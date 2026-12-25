@@ -111,7 +111,7 @@ def test_patch_touches_expected_files_once(patch_text: str) -> None:
     }
     assert expected <= set(files), f"Missing from the patch: {sorted(expected - set(files))}"
     new = patch_text.count("\nnew file mode ")
-    assert (len(files) - new, new) == (92, 183), "Update the file counts in README.md and docs/BENCHMARKS.md too"
+    assert (len(files) - new, new) == (93, 183), "Update the file counts in README.md and docs/BENCHMARKS.md too"
 
 
 # --- features that must stay in the engine --------------------------------------------
@@ -311,6 +311,14 @@ FEATURES: dict[str, tuple[str, ...]] = {
         "indexer_kpool_select_tail",
         "indexer_compressor_gate",
         "indexer_compressor_ape",
+    ),
+    "pr3-iocp-dsv41": (
+        "stage_aligned",
+        "set_pre_destroy_drain",
+        "zero_copy_inserts",
+        "run_direct",
+        "submit_async",
+        "CHONK_NVME_SHADOW_PREFETCH",
     ),
 }
 
