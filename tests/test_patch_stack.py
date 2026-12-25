@@ -111,7 +111,7 @@ def test_patch_touches_expected_files_once(patch_text: str) -> None:
     }
     assert expected <= set(files), f"Missing from the patch: {sorted(expected - set(files))}"
     new = patch_text.count("\nnew file mode ")
-    assert (len(files) - new, new) == (93, 183), "Update the file counts in README.md and docs/BENCHMARKS.md too"
+    assert (len(files) - new, new) == (95, 183), "Update the file counts in README.md and docs/BENCHMARKS.md too"
 
 
 # --- features that must stay in the engine --------------------------------------------
@@ -319,6 +319,14 @@ FEATURES: dict[str, tuple[str, ...]] = {
         "run_direct",
         "submit_async",
         "CHONK_NVME_SHADOW_PREFETCH",
+    ),
+    "pr4-hopt-dspark-apro": (
+        "CHONK_HOPT_SPLIT_DEPTH",
+        "BACKBONE_LING3_MLA",
+        "AproHostAction",
+        "host_tier_action",
+        "nvme_fill_frac",
+        "extract_final_inp",
     ),
 }
 
