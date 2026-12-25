@@ -110,9 +110,8 @@ def test_patch_touches_expected_files_once(patch_text: str) -> None:
         "tests/chonk/test-draft-fit.cpp",
     }
     assert expected <= set(files), f"Missing from the patch: {sorted(expected - set(files))}"
-    # chonk code lives in new files. Rebased onto Dec 25 upstream 5090ef28: 87 modified upstream files, 181 new chonk files.
     new = patch_text.count("\nnew file mode ")
-    assert (len(files) - new, new) == (87, 181), "Update the file counts in README.md and docs/BENCHMARKS.md too"
+    assert (len(files) - new, new) == (92, 183), "Update the file counts in README.md and docs/BENCHMARKS.md too"
 
 
 # --- features that must stay in the engine --------------------------------------------
@@ -304,6 +303,14 @@ FEATURES: dict[str, tuple[str, ...]] = {
         "kWindowsFreeRamFloor",
         "effective_host_tier_mib",
         "decode_nvme_bytes",
+    ),
+    "pr2-ling33-day0": (
+        "bailing3_build_inp_kpool",
+        "bailing3_rope_to_neox",
+        "bailing3_rope_leading_norm",
+        "indexer_kpool_select_tail",
+        "indexer_compressor_gate",
+        "indexer_compressor_ape",
     ),
 }
 

@@ -7136,6 +7136,174 @@ index 949114f356096c5e54352783ad279ed3fba96819..c39fc49bb1ad373c8fcd1b5322e348cf
  struct common_speculative_deleter {
      void operator()(common_speculative * s) { common_speculative_free(s); }
  };
+diff --git a/conversion/bailingmoe3.py b/conversion/bailingmoe3.py
+index 36b931564927f4eff5354bbe61d9c8341718f00b..4b170fe0b2274ca92e21b84f09cd6e66dbc31eb1 100644
+--- a/conversion/bailingmoe3.py
++++ b/conversion/bailingmoe3.py
+@@ -20,7 +20,7 @@ class BailingMoeV3Model(TextModel):
+     model_arch = gguf.MODEL_ARCH.BAILINGMOE3
+     supports_mtp_export = True
+ 
+-    _experts: list[dict[str, Tensor]] | None = None
++    _experts: list[dict[str, dict[int, Tensor]]] | None = None
+     _main_layers: int | None = None
+ 
+     def __init__(self, *args, **kwargs):
+@@ -40,8 +40,17 @@ class BailingMoeV3Model(TextModel):
+ 
+     def is_full_attention(self, bid: int) -> bool:
+         n_layer = self.hparams["num_hidden_layers"]
++        if bid >= n_layer:
++            return True
+         layer_group_size = self.hparams["layer_group_size"]
+-        return bid >= n_layer or (bid + 1) % layer_group_size == 0 or bid >= n_layer // layer_group_size * layer_group_size
++        if isinstance(layer_group_size, list):
++            if len(layer_group_size) != n_layer:
++                raise ValueError(f"layer_group_size list length {len(layer_group_size)} != num_hidden_layers {n_layer}")
++            kind = layer_group_size[bid]
++            if kind not in (0, 1):
++                raise ValueError(f"layer_group_size[{bid}] = {kind!r}, expected 0 (MLA) or 1 (KDA)")
++            return kind == 0
++        return (bid + 1) % layer_group_size == 0 or bid >= n_layer // layer_group_size * layer_group_size
+ 
+     def set_gguf_parameters(self):
+         if not self.hparams.get("no_kda_lora", False):
+@@ -96,6 +105,28 @@ class BailingMoeV3Model(TextModel):
+         if not self.no_mtp and (nextn_layers := self.hparams.get("num_nextn_predict_layers", 0)):
+             self.gguf_writer.add_nextn_predict_layers(nextn_layers)
+ 
++        index_compress_ratio = int(self.hparams.get("index_compress_ratio") or 1)
++        if index_compress_ratio > 1:
++            index_n_heads = int(self.hparams["index_n_heads"])
++            index_head_dim = int(self.hparams["index_head_dim"])
++            index_topk = int(self.hparams["index_topk"])
++            if index_topk <= 0 or index_topk % index_compress_ratio != 0:
++                raise ValueError(f"index_topk={index_topk} must be a positive multiple of index_compress_ratio={index_compress_ratio}")
++            if not self.hparams.get("index_weighted_pooling", False):
++                raise ValueError("BailingMoeV3 CSA currently requires index_weighted_pooling=true")
++            if self.hparams.get("index_k_norm_type", "LayerNorm") != "LayerNorm":
++                raise ValueError(f"Unsupported BailingMoeV3 index_k_norm_type: {self.hparams.get('index_k_norm_type')!r}")
++            if self.hparams.get("indexer_rope_interleave") is False:
++                raise ValueError("BailingMoeV3 CSA currently requires indexer_rope_interleave=true")
++
++            self.gguf_writer.add_layer_norm_eps(float(self.hparams.get("index_k_norm_eps") or self.hparams["rms_norm_eps"]))
++            self.gguf_writer.add_indexer_head_count(index_n_heads)
++            self.gguf_writer.add_indexer_key_length(index_head_dim)
++            self.gguf_writer.add_indexer_top_k(index_topk)
++            self.gguf_writer.add_indexer_kpool(index_compress_ratio)
++            self.gguf_writer.add_indexer_kpool_select_tail(True)
++            self.gguf_writer.add_indexer_types([self.is_full_attention(il) for il in range(self.hparams["num_hidden_layers"])])
++
+     def prepare_metadata(self, vocab_only: bool):
+         from_dir = self.fname_out.is_dir()
+         super().prepare_metadata(vocab_only=vocab_only)
+@@ -109,11 +140,31 @@ class BailingMoeV3Model(TextModel):
+             self.metadata.version, size_label=None, output_type=output_type, model_type=None)
+         self.fname_out = self.fname_out.parent / f"mtp-{fname_default}.gguf"
+ 
++    def tensor_force_quant(self, name: str, new_name: str, bid: int | None, n_dims: int) -> gguf.GGMLQuantizationType | bool:
++        if any(
++            self.match_model_tensor_name(new_name, key, bid)
++            for key in (
++                gguf.MODEL_TENSOR.INDEXER_K_NORM,
++                gguf.MODEL_TENSOR.INDEXER_PROJ,
++                gguf.MODEL_TENSOR.INDEXER_ATTN_K,
++                gguf.MODEL_TENSOR.INDEXER_ATTN_Q_B,
++                gguf.MODEL_TENSOR.INDEXER_KPOOL_GATE,
++                gguf.MODEL_TENSOR.INDEXER_KPOOL_APE,
++                gguf.MODEL_TENSOR.FFN_GATE_INP,
++                gguf.MODEL_TENSOR.SSM_BETA,
++                gguf.MODEL_TENSOR.ATTN_GATE,
++            )
++        ):
++            return gguf.GGMLQuantizationType.F32
++        return super().tensor_force_quant(name, new_name, bid, n_dims)
++
+     @classmethod
+     def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]] | None:
+         name, gen = item
+         if name.endswith(".expert_bias"):
+             name += ".bias"
++        if name.endswith(".attention.indexer.wk_gate_ape"):
++            name += ".weight"
+ 
+         if cls._main_layers is None:
+             return super().filter_tensors((name, gen))
+@@ -148,27 +199,50 @@ class BailingMoeV3Model(TextModel):
+                 raise ValueError(f"unexpected f_proj on full-attention layer {bid}")
+             name = self.format_tensor_name(gguf.MODEL_TENSOR.SSM_F_A, bid)
+ 
++        if name.endswith(".attention.w_kc"):
++            assert bid is not None
++            name_k = self.format_tensor_name(gguf.MODEL_TENSOR.ATTN_K_B, bid)
++            yield from super().modify_tensors(data_torch.transpose(1, 2).contiguous(), name_k, bid)
++            return
++
++        if name.endswith(".attention.w_vc"):
++            assert bid is not None
++            name_v = self.format_tensor_name(gguf.MODEL_TENSOR.ATTN_V_B, bid)
++            yield from super().modify_tensors(data_torch.transpose(1, 2).contiguous(), name_v, bid)
++            return
++
++        if ".attention.indexer." in name or name.endswith((".mlp.gate.weight", ".attention.b_proj.weight")):
++            data_torch = data_torch.to(torch.float32)
++
+         if name.endswith(".attention.g_proj.weight"):
+             assert bid is not None
+-            tensor = gguf.MODEL_TENSOR.ATTN_GATE if self.is_full_attention(bid) else gguf.MODEL_TENSOR.SSM_G_A
++            is_full = self.is_full_attention(bid)
++            tensor = gguf.MODEL_TENSOR.ATTN_GATE if is_full else gguf.MODEL_TENSOR.SSM_G_A
++            if is_full:
++                data_torch = data_torch.to(torch.float32)
+             name = self.format_tensor_name(tensor, bid)
+ 
+         if ".mlp.experts." in name:
+             n_experts = self.hparams["num_experts"]
+             assert bid is not None
++            m_exp = re.search(r"\.mlp\.experts\.(\d+)\.(down_proj|gate_proj|up_proj)\.weight$", name)
++            assert m_exp is not None, f"Unexpected expert tensor name: {name}"
++            expert_id = int(m_exp.group(1))
++            weight_name = m_exp.group(2)
+ 
+             if self._experts is None:
+                 self._experts = [{} for _ in range(self.block_count)]
+ 
+-            self._experts[bid][name] = data_torch
+-            if len(self._experts[bid]) >= n_experts * 3:
+-                for weight_name in ("down_proj", "gate_proj", "up_proj"):
+-                    tensors = []
+-                    for expert_id in range(n_experts):
+-                        expert_name = f"model.layers.{bid}.mlp.experts.{expert_id}.{weight_name}.weight"
+-                        tensors.append(self._experts[bid].pop(expert_name))
+-                    merged_name = f"model.layers.{bid}.mlp.experts.{weight_name}.weight"
+-                    yield from super().modify_tensors(torch.stack(tensors, dim=0), merged_name, bid)
++            bucket: dict[int, Tensor] = self._experts[bid].setdefault(weight_name, {})
++            bucket[expert_id] = data_torch
++
++            if len(bucket) == n_experts:
++                tensors = [bucket.pop(eid) for eid in range(n_experts)]
++                del self._experts[bid][weight_name]
++                merged_name = f"model.layers.{bid}.mlp.experts.{weight_name}.weight"
++                stacked = torch.stack(tensors, dim=0)
++                del tensors
++                yield from super().modify_tensors(stacked, merged_name, bid)
+             return
+ 
+         if name.endswith(".attention.kv_b_proj.weight"):
+@@ -190,7 +264,12 @@ class BailingMoeV3Model(TextModel):
+     def prepare_tensors(self):
+         super().prepare_tensors()
+         if self._experts is not None:
+-            experts = [name for layer in self._experts for name in layer]
++            experts = [
++                f"blk.{bid}.{weight_name}.{eid}"
++                for bid, layer in enumerate(self._experts)
++                for weight_name, bucket in layer.items()
++                for eid in bucket
++            ]
+             if experts:
+                 raise ValueError(f"Unprocessed experts: {experts}")
+ 
 diff --git a/conversion/glm.py b/conversion/glm.py
 index a561e0aa8a00adc0841e831f67140211f205142d..c5094d338e8c313fceda9fd4a02a1fba031de028 100644
 --- a/conversion/glm.py
@@ -37050,6 +37218,60 @@ index d676288e2ef19cabffb562218bca809ba94b40df..7a258909b94c9910fed07ae314d13352
  }
  
  #define VDR_NVFP4_Q8_1_MMVQ 4
+diff --git a/gguf-py/gguf/constants.py b/gguf-py/gguf/constants.py
+index 4b9c42bd410dfa4c0cb9c195bc78ed53cfc1c3aa..7f88ef3134329010cc53ab9aad55020a0140845d 100644
+--- a/gguf-py/gguf/constants.py
++++ b/gguf-py/gguf/constants.py
+@@ -6004,6 +6004,12 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
+         MODEL_TENSOR.ATTN_K_B,
+         MODEL_TENSOR.ATTN_V_B,
+         MODEL_TENSOR.ATTN_KV_A_NORM,
++        MODEL_TENSOR.INDEXER_K_NORM,
++        MODEL_TENSOR.INDEXER_PROJ,
++        MODEL_TENSOR.INDEXER_ATTN_K,
++        MODEL_TENSOR.INDEXER_ATTN_Q_B,
++        MODEL_TENSOR.INDEXER_KPOOL_GATE,
++        MODEL_TENSOR.INDEXER_KPOOL_APE,
+         MODEL_TENSOR.FFN_NORM,
+         MODEL_TENSOR.FFN_GATE,
+         MODEL_TENSOR.FFN_DOWN,
+diff --git a/gguf-py/gguf/tensor_mapping.py b/gguf-py/gguf/tensor_mapping.py
+index e1e69cba50b88c1c5ee02ac2c9162dea84d80a54..a9217f6c70d3f901f2ddfa6c675042ebe95ab56f 100644
+--- a/gguf-py/gguf/tensor_mapping.py
++++ b/gguf-py/gguf/tensor_mapping.py
+@@ -1818,26 +1818,32 @@ class TensorNameMap:
+         MODEL_TENSOR.INDEXER_K_NORM: (
+             "model.layers.{bid}.self_attn.indexer.k_norm",  # DSA
+             "model.layers.{bid}.self_attn.index_k_norm",    # MSA
++            "model.layers.{bid}.attention.indexer.k_norm",
+         ),
+ 
+         MODEL_TENSOR.INDEXER_PROJ: (
+             "model.layers.{bid}.self_attn.indexer.weights_proj", # DSA
++            "model.layers.{bid}.attention.indexer.weights_proj",
+         ),
+ 
+         MODEL_TENSOR.INDEXER_ATTN_K: (
+             "model.layers.{bid}.self_attn.indexer.wk", # DSA
++            "model.layers.{bid}.attention.indexer.wk",
+         ),
+ 
+         MODEL_TENSOR.INDEXER_ATTN_Q_B: (
+             "model.layers.{bid}.self_attn.indexer.wq_b", # DSA
++            "model.layers.{bid}.attention.indexer.wq_b",
+         ),
+ 
+         MODEL_TENSOR.INDEXER_KPOOL_GATE: (
+             "model.layers.{bid}.self_attn.indexer.index_kpool_compress_gate", # glm5-next
++            "model.layers.{bid}.attention.indexer.wk_gate",
+         ),
+ 
+         MODEL_TENSOR.INDEXER_KPOOL_APE: (
+             "model.layers.{bid}.self_attn.indexer.index_kpool_compress_ape", # glm5-next
++            "model.layers.{bid}.attention.indexer.wk_gate_ape",
+         ),
+ 
+         MODEL_TENSOR.INDEXER_Q_PROJ: (
 diff --git a/include/llama.h b/include/llama.h
 index ad6da2f125f5ee7b9005802d59c9a1c98804b53f..4549dabf211808858e78ea9a0583d23812ed6030 100644
 --- a/include/llama.h
@@ -77213,6 +77435,27 @@ index 744245dd935c88b213c3551521fba8a63dc09b1e..ab6c0fd53e73ba9c6abf3fe044f633b4
  };
  
  using llama_moe_cache_ptr = std::unique_ptr<llama_moe_cache>;
+diff --git a/src/llama-quant.cpp b/src/llama-quant.cpp
+index 49a86facb56ec69b52592d553c02d93f5d72723d..5755e4188a98b07431534388c428722aebbcbf21 100644
+--- a/src/llama-quant.cpp
++++ b/src/llama-quant.cpp
+@@ -410,6 +410,16 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
+         quantize &= name.find("attn_v_b.weight")         == std::string::npos;
+     }
+ 
++    if (arch == LLM_ARCH_BAILINGMOE3) {
++        quantize &= name.find("indexer.attn_q_b")        == std::string::npos;
++        quantize &= name.find("indexer.attn_k")          == std::string::npos;
++        quantize &= name.find("indexer.proj")            == std::string::npos;
++        quantize &= name.find("indexer_compressor_gate") == std::string::npos;
++        quantize &= name.find("indexer_compressor_ape")  == std::string::npos;
++        quantize &= name.find("ssm_beta.weight")         == std::string::npos;
++        quantize &= name.find("attn_gate.weight")        == std::string::npos;
++    }
++
+     // xing4_0: do not quantize the MHC hyper-connection gate matrices
+     // (the 1D hc_*_base / hc_*_scale tensors are already excluded by the n_dims < 2 rule)
+     if (arch == LLM_ARCH_XING4_0) {
 diff --git a/src/llama-sampler.cpp b/src/llama-sampler.cpp
 index d8cd441a55838e9b5b53ecf23a0f2be901787504..85665f7cf196fa23609c8e6802a77eaa3f2f8ae8 100644
 --- a/src/llama-sampler.cpp
@@ -77319,6 +77562,469 @@ index d8cd441a55838e9b5b53ecf23a0f2be901787504..85665f7cf196fa23609c8e6802a77eaa
  struct llama_sampler * llama_sampler_init_logit_bias(
                           int32_t   n_vocab,
                           int32_t   n_logit_bias,
+diff --git a/src/models/bailingmoe3.cpp b/src/models/bailingmoe3.cpp
+index 38baabc54109736cb46531fcaa1d0823f66c2bc8..56ea9732f4452e3d0341e34b7ea4f5d170d2e133 100644
+--- a/src/models/bailingmoe3.cpp
++++ b/src/models/bailingmoe3.cpp
+@@ -1,10 +1,151 @@
+ #include "models.h"
++#include "llama-memory-hybrid-idx.h"
+ #include "llama-memory-recurrent.h"
+ 
+ #include <algorithm>
++#include <cmath>
++#include <stdexcept>
++
++namespace {
++
++class bailing3_kpool_input : public llm_graph_input_i {
++public:
++    bailing3_kpool_input(const llama_memory_hybrid_idx_context * mctx, uint32_t kpool) : mctx(mctx), kpool(kpool) {}
++    virtual ~bailing3_kpool_input() = default;
++
++    void set_input(const llama_ubatch * ubatch) override {
++        mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
++        mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, sel_mask,
++                              new_pool_idxs, new_pool_rep, ubatch, new_pool_pos);
++    }
++
++    bool can_reuse(const llm_graph_params & params) override {
++        mctx = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx);
++        const auto * idx = mctx ? mctx->get_idx() : nullptr;
++        if (idx == nullptr) {
++            return false;
++        }
++        const uint32_t cur_n_pool = mctx->get_n_kpool();
++        const bool cur_sparse = cur_n_pool > budget;
++        bool res = true;
++        res &= k_idxs->ne[0]     == (int64_t) params.ubatch.n_tokens;
++        res &= pool_cells->ne[0] == (int64_t) cur_n_pool;
++        res &= pool_mask->ne[1]  == (int64_t) params.ubatch.n_tokens;
++        res &= tail_idxs->ne[1]  == (int64_t) params.ubatch.n_tokens;
++        res &= n_kv              == idx->get_n_kv();
++        res &= n_new             == std::max(mctx->get_n_kpool_new(), 1u);
++        res &= sparse_active     == cur_sparse;
++        return res;
++    }
++
++    ggml_tensor * k_idxs        = nullptr;
++    ggml_tensor * pool_cells    = nullptr;
++    ggml_tensor * pool_idxs     = nullptr;
++    ggml_tensor * pool_mask     = nullptr;
++    ggml_tensor * tail_idxs     = nullptr;
++    ggml_tensor * sel_mask      = nullptr;
++    ggml_tensor * new_pool_idxs = nullptr;
++    ggml_tensor * new_pool_rep  = nullptr;
++    ggml_tensor * new_pool_pos  = nullptr;
++
++    const llama_memory_hybrid_idx_context * mctx;
++    const uint32_t kpool;
++    uint32_t budget        = 0;
++    uint32_t n_new         = 0;
++    uint32_t n_sel         = 0;
++    uint32_t n_kv          = 0;
++    bool     sparse_active = false;
++};
++
++static bailing3_kpool_input * bailing3_build_inp_kpool(
++        ggml_context * ctx0, ggml_cgraph * gf, llm_graph_result * res,
++        const llama_hparams & hparams, const llama_cparams & cparams,
++        const llama_ubatch & ubatch, const llama_memory_hybrid_idx_context * mctx_hyb) {
++    const auto * mctx_idx = mctx_hyb->get_idx();
++    GGML_ASSERT(mctx_idx != nullptr);
++
++    const int64_t  n_tokens = ubatch.n_tokens;
++    const uint32_t kpool    = hparams.indexer_kpool;
++    const uint32_t n_pool   = mctx_hyb->get_n_kpool();
++    const uint32_t n_kv     = mctx_idx->get_n_kv();
++    const uint32_t n_new    = std::max(mctx_hyb->get_n_kpool_new(), 1u);
++    const uint32_t budget   = hparams.indexer_top_k / kpool;
++
++    auto inp = std::make_unique<bailing3_kpool_input>(mctx_hyb, kpool);
++
++    inp->k_idxs     = mctx_idx->build_input_k_idxs(ctx0, ubatch);
++    inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
++    inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
++    inp->pool_mask  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
++    inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);
++    ggml_set_input(inp->pool_cells);
++    ggml_set_input(inp->pool_idxs);
++    ggml_set_input(inp->pool_mask);
++    ggml_set_input(inp->tail_idxs);
++
++    ggml_build_forward_expand(gf, inp->k_idxs);
++    ggml_build_forward_expand(gf, inp->pool_cells);
++    ggml_build_forward_expand(gf, inp->pool_idxs);
++    ggml_build_forward_expand(gf, inp->pool_mask);
++    ggml_build_forward_expand(gf, inp->tail_idxs);
++
++    inp->budget        = budget;
++    inp->n_kv          = n_kv;
++    inp->n_new         = n_new;
++    inp->sparse_active = n_pool > budget;
++
++    const int64_t n_top_pool = std::min<int64_t>(n_pool, budget);
++    const int64_t n_sel      = (int64_t) kpool * n_top_pool + (hparams.indexer_kpool_select_tail ? (int64_t) kpool - 1 : 0);
++    inp->n_sel = (uint32_t) n_sel;
++
++    if (inp->sparse_active && !cparams.fused_top_k_mask) {
++        inp->sel_mask = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, n_sel, 1, 1, n_tokens);
++        ggml_set_input(inp->sel_mask);
++        ggml_build_forward_expand(gf, inp->sel_mask);
++    }
++
++    inp->new_pool_idxs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, (int64_t) kpool * n_new);
++    inp->new_pool_rep  = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_new);
++    inp->new_pool_pos  = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4 * (int64_t) n_new);
++    ggml_set_input(inp->new_pool_idxs);
++    ggml_set_input(inp->new_pool_rep);
++    ggml_set_input(inp->new_pool_pos);
++
++    ggml_build_forward_expand(gf, inp->new_pool_idxs);
++    ggml_build_forward_expand(gf, inp->new_pool_rep);
++    ggml_build_forward_expand(gf, inp->new_pool_pos);
++
++    return static_cast<bailing3_kpool_input *>(res->add_input(std::move(inp)));
++}
++
++static ggml_tensor * bailing3_rope_to_neox(ggml_context * ctx0, ggml_tensor * x) {
++    const int64_t n_rot = x->ne[0];
++    x = ggml_reshape_4d(ctx0, ggml_cont(ctx0, x), 2, n_rot / 2, x->ne[1], x->ne[2]);
++    x = ggml_cont(ctx0, ggml_permute(ctx0, x, 1, 0, 2, 3));
++    return ggml_reshape_3d(ctx0, x, n_rot, x->ne[2], x->ne[3]);
++}
++
++static ggml_tensor * bailing3_rope_leading_norm(
++        ggml_context * ctx0, ggml_tensor * cur, ggml_tensor * pos,
++        const llama_model & model, const llama_cparams & cparams, int il) {
++    const llama_rope_params rp = model.get_rope_params(cparams, il);
++    if (rp.n_rot == 0) {
++        return cur;
++    }
++    ggml_tensor * pos_1d = pos->ne[0] == cur->ne[2] ? pos : ggml_view_1d(ctx0, pos, cur->ne[2], 0);
++    return ggml_rope_ext(ctx0, cur, pos_1d, rp.factors,
++            rp.n_rot, GGML_ROPE_TYPE_NORMAL, rp.n_ctx_orig,
++            rp.freq_base, rp.freq_scale, rp.ext_factor,
++            rp.attn_factor, rp.beta_fast, rp.beta_slow);
++}
++
++}
+ 
+ void llama_model_bailingmoe3::load_arch_hparams(llama_model_loader & ml) {
+     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,      hparams.f_norm_rms_eps);
++    if (!ml.get_key(LLM_KV_ATTENTION_LAYERNORM_EPS,     hparams.f_norm_eps, false)) {
++        hparams.f_norm_eps = hparams.f_norm_rms_eps;
++    }
+     ml.get_key(LLM_KV_ATTENTION_KEY_LENGTH_MLA,         hparams.n_embd_head_k_mla_impl);
+     ml.get_key(LLM_KV_ATTENTION_VALUE_LENGTH_MLA,       hparams.n_embd_head_v_mla_impl);
+     ml.get_key(LLM_KV_ATTENTION_KV_LORA_RANK,           hparams.n_lora_kv);
+@@ -37,6 +178,31 @@ void llama_model_bailingmoe3::load_arch_hparams(llama_model_loader & ml) {
+         hparams.is_recr_impl[il] = hparams.n_head_kv(il) == 0;
+     }
+ 
++    ml.get_key(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT,        hparams.indexer_n_head,            false);
++    ml.get_key(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH,        hparams.indexer_head_size,         false);
++    ml.get_key(LLM_KV_ATTENTION_INDEXER_TOP_K,             hparams.indexer_top_k,             false);
++    ml.get_key(LLM_KV_ATTENTION_INDEXER_KPOOL,             hparams.indexer_kpool,             false);
++    ml.get_key(LLM_KV_ATTENTION_INDEXER_KPOOL_SELECT_TAIL, hparams.indexer_kpool_select_tail, false);
++    if (hparams.indexer_head_size > 0) {
++        std::fill(hparams.is_indexer_full_impl.begin(), hparams.is_indexer_full_impl.end(), 0);
++        if (!ml.get_key_or_arr(LLM_KV_ATTENTION_INDEXER_TYPES, hparams.is_indexer_full_impl, hparams.n_layer(), false)) {
++            for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
++                hparams.is_indexer_full_impl[il] = hparams.is_recr(il) ? 0 : 1;
++            }
++        }
++        if (hparams.indexer_n_head == 0) {
++            throw std::runtime_error("bailingmoe3: indexer_n_head must be > 0");
++        }
++        if (hparams.indexer_kpool < 2 || hparams.indexer_top_k == 0 || hparams.indexer_top_k % hparams.indexer_kpool != 0) {
++            throw std::runtime_error("bailingmoe3: indexer top_k must be a positive multiple of kpool (>= 2)");
++        }
++        if (hparams.indexer_head_size < hparams.n_rot()) {
++            throw std::runtime_error("bailingmoe3: indexer_head_size must be >= qk_rope_head_dim");
++        }
++        hparams.indexer_kpool_row      = 3;
++        hparams.indexer_kpool_by_order = true;
++    }
++
+     switch (hparams.n_layer()) {
+         case 24: type = hparams.n_embd == 1536 && hparams.n_expert == 128 ? LLM_TYPE_7_9B_A1_3B : LLM_TYPE_UNKNOWN; break;
+         case 42: type = hparams.n_embd == 2560 && hparams.n_expert == 512 ? LLM_TYPE_124B_A5_1B : LLM_TYPE_UNKNOWN; break;
+@@ -100,6 +266,20 @@ void llama_model_bailingmoe3::load_arch_tensors(llama_model_loader & ml) {
+             layer.wv_b = create_tensor(tn(LLM_TENSOR_ATTN_V_B, "weight", il), { kv_lora_rank, v_head_dim, n_head }, trunk_flags);
+             layer.wqkv_gate = create_tensor(tn(LLM_TENSOR_ATTN_GATE, "weight", il), { n_embd, n_head }, trunk_flags);
+             layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", il), { n_head * v_head_dim, n_embd }, trunk_flags);
++            if (hparams.indexer_head_size > 0 && hparams.is_indexer_full(il)) {
++                const int64_t n_idx_head = hparams.indexer_n_head;
++                const int64_t n_idx_dim  = hparams.indexer_head_size;
++                const int64_t kpool      = hparams.indexer_kpool;
++                const int64_t q_idx_in   = q_lora_rank > 0 ? q_lora_rank : n_embd;
++
++                layer.indexer_k_norm     = create_tensor(tn(LLM_TENSOR_INDEXER_K_NORM,     "weight", il), { n_idx_dim }, trunk_flags);
++                layer.indexer_k_norm_b   = create_tensor(tn(LLM_TENSOR_INDEXER_K_NORM,     "bias",   il), { n_idx_dim }, trunk_flags);
++                layer.indexer_proj       = create_tensor(tn(LLM_TENSOR_INDEXER_PROJ,       "weight", il), { n_embd, n_idx_head }, trunk_flags);
++                layer.indexer_attn_k     = create_tensor(tn(LLM_TENSOR_INDEXER_ATTN_K,     "weight", il), { n_embd, n_idx_dim }, trunk_flags);
++                layer.indexer_attn_q_b   = create_tensor(tn(LLM_TENSOR_INDEXER_ATTN_Q_B,   "weight", il), { q_idx_in, n_idx_head * n_idx_dim }, trunk_flags);
++                layer.indexer_kpool_gate = create_tensor(tn(LLM_TENSOR_INDEXER_KPOOL_GATE, "weight", il), { n_embd, n_idx_dim }, trunk_flags);
++                layer.indexer_kpool_ape  = create_tensor(tn(LLM_TENSOR_INDEXER_KPOOL_APE,  "weight", il), { n_idx_dim, kpool }, trunk_flags);
++            }
+         }
+ 
+         layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", il), { n_embd }, trunk_flags);
+@@ -156,13 +336,51 @@ void llama_model_bailingmoe3::load_arch_tensors(llama_model_loader & ml) {
+ llama_memory_i * llama_model_bailingmoe3::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
+     // the dense MTP head uses a plain attention KV cache instead of the hybrid memory
+     if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
++        if (hparams.n_layer_nextn == 0) {
++            throw std::runtime_error("BailingMoE3 MTP requires n_layer_nextn > 0");
++        }
+         memory_layers layers;
+         layers.attn = [this](uint32_t il) { return il >= hparams.n_layer(); };
+ 
+         return create_memory_attn(params, cparams, layers);
+     }
+ 
+-    return llama_model_base::create_memory(params, cparams);
++    if (hparams.indexer_head_size == 0) {
++        return llama_model_base::create_memory(params, cparams);
++    }
++
++    llama_memory_hybrid_idx::layer_filter_cb filter_attn = [&](uint32_t il) {
++        return il < hparams.n_layer() && !hparams.is_recr(il);
++    };
++    llama_memory_hybrid_idx::layer_filter_cb filter_recr = [&](uint32_t il) {
++        return il < hparams.n_layer() && hparams.is_recr(il);
++    };
++    llama_memory_hybrid_idx::layer_filter_cb filter_idx = [&](uint32_t il) {
++        return il < hparams.n_layer() && !hparams.is_recr(il) && hparams.is_indexer_full(il);
++    };
++
++    return new llama_memory_hybrid_idx(
++        *this,
++        params.no_alloc,
++        params.type_k,
++        params.type_v,
++        params.type_k,
++        0,
++        !cparams.flash_attn,
++        cparams.n_ctx_seq,
++        hparams.n_swa,
++        hparams.swa_type,
++        GGML_TYPE_F32,
++        GGML_TYPE_F32,
++        std::max((uint32_t) 1, cparams.n_seq_max),
++        cparams.n_seq_max,
++        cparams.n_rs_seq,
++        cparams.rs_replay,
++        cparams.offload_kqv,
++        cparams.kv_unified,
++        std::move(filter_attn),
++        std::move(filter_recr),
++        std::move(filter_idx));
+ }
+ 
+ std::unique_ptr<llm_graph_context> llama_model_bailingmoe3::build_arch_graph(const llm_graph_params & params) const {
+@@ -213,8 +431,18 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
+ 
+     auto * inp = build_inp_mem_hybrid_k();
+     auto * inp_rs = inp->get_recr();
++    ggml_build_forward_expand(gf, inp_rs->s_copy);
+     auto * inp_attn = inp->get_attn();
+ 
++    const auto * mctx_hyb = hparams.indexer_head_size > 0
++            ? static_cast<const llama_memory_hybrid_idx_context *>(mctx)
++            : nullptr;
++    bailing3_kpool_input * inp_kpool = nullptr;
++    if (mctx_hyb != nullptr && mctx_hyb->has_indexer()) {
++        GGML_ASSERT(mctx_hyb->get_idx_n_kv() == mctx_hyb->get_attn()->get_n_kv());
++        inp_kpool = bailing3_build_inp_kpool(ctx0, gf, res, hparams, cparams, ubatch, mctx_hyb);
++    }
++
+     ggml_tensor * inp_pos = build_inp_pos();
+     ggml_tensor * inp_out_ids = build_inp_out_ids();
+ 
+@@ -289,13 +517,14 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
+             cb(cur, "kda_out", il);
+         } else {
+             ggml_tensor * attn_input = cur;
++            ggml_tensor * q_lora = cur;
+             ggml_tensor * q_all;
+             if (layer.wq_a) {
+-                q_all = build_lora_mm(layer.wq_a, cur);
+-                cb(q_all, "q_a", il);
+-                q_all = build_norm(q_all, layer.attn_q_a_norm, nullptr, LLM_NORM_RMS, il);
+-                cb(q_all, "q_a_norm", il);
+-                q_all = build_lora_mm(layer.wq_b, q_all);
++                q_lora = build_lora_mm(layer.wq_a, cur);
++                cb(q_lora, "q_a", il);
++                q_lora = build_norm(q_lora, layer.attn_q_a_norm, nullptr, LLM_NORM_RMS, il);
++                cb(q_lora, "q_a_norm", il);
++                q_all = build_lora_mm(layer.wq_b, q_lora);
+                 cb(q_all, "q_b", il);
+             } else {
+                 q_all = build_lora_mm(layer.wq, cur);
+@@ -316,6 +545,10 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
+                     ggml_row_size(kv_all->type, kv_lora_rank + qk_rope_head_dim),
+                     ggml_row_size(kv_all->type, kv_lora_rank));
+ 
++            if (hparams.indexer_head_size > 0 && hparams.use_mrope()) {
++                q_pe = bailing3_rope_to_neox(ctx0, q_pe);
++                k_pe = bailing3_rope_to_neox(ctx0, k_pe);
++            }
+             q_pe = build_rope(q_pe, inp_pos, il);
+             k_pe = build_rope(k_pe, inp_pos, il);
+             kv = build_norm(kv, layer.attn_kv_a_norm, nullptr, LLM_NORM_RMS, il);
+@@ -328,8 +561,148 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
+             kv = ggml_reshape_3d(ctx0, kv, kv_lora_rank, 1, n_tokens);
+             ggml_tensor * k = ggml_concat(ctx0, kv, k_pe, 0);
+ 
+-            cur = build_attn(inp_attn, nullptr, nullptr,
+-                    q, k, kv, nullptr, nullptr, layer.wv_b, kq_scale, il);
++            if (inp_kpool != nullptr && hparams.is_indexer_full(il)) {
++                const auto * mctx_lid = mctx_hyb->get_idx();
++                const int64_t n_idx_head = hparams.indexer_n_head;
++                const int64_t n_idx_dim  = hparams.indexer_head_size;
++                const int64_t kpool      = inp_kpool->kpool;
++                const int64_t n_pool     = inp_kpool->pool_cells->ne[0];
++                const int64_t n_new      = inp_kpool->n_new;
++
++                ggml_tensor * ik = build_lora_mm(layer.indexer_attn_k, attn_input);
++                cb(ik, "indexer_k_raw", il);
++                ggml_tensor * ig = build_lora_mm(layer.indexer_kpool_gate, attn_input);
++                cb(ig, "indexer_gate", il);
++
++                ggml_tensor * pzero  = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_dim, n_tokens), 0.0f);
++                ggml_tensor * packed = ggml_concat(ctx0, ggml_concat(ctx0, ik, ig, 0), pzero, 0);
++                packed = ggml_reshape_3d(ctx0, packed, 3 * n_idx_dim, 1, n_tokens);
++                ggml_build_forward_expand(gf, mctx_lid->cpy_k(ctx0, packed, inp_kpool->k_idxs, il));
++
++                auto kpool_cache = mctx_hyb->get_kpool_access(ctx0, il, n_idx_dim);
++
++                ggml_tensor * rows = kpool_cache.gather_key_gate(inp_kpool->new_pool_idxs);
++                rows = ggml_reshape_3d(ctx0, rows, 2 * n_idx_dim, kpool, n_new);
++
++                ggml_tensor * pk = ggml_view_3d(ctx0, rows, n_idx_dim, kpool, n_new, rows->nb[1], rows->nb[2], 0);
++                ggml_tensor * pg = ggml_view_3d(ctx0, rows, n_idx_dim, kpool, n_new, rows->nb[1], rows->nb[2],
++                        ggml_row_size(rows->type, n_idx_dim));
++
++                ggml_tensor * logits = ggml_add(ctx0, pg, layer.indexer_kpool_ape);
++                logits = ggml_cont(ctx0, ggml_permute(ctx0, logits, 1, 0, 2, 3));
++                ggml_tensor * probs = ggml_soft_max(ctx0, ggml_reshape_2d(ctx0, logits, kpool, n_idx_dim * n_new));
++                probs = ggml_reshape_3d(ctx0, probs, kpool, n_idx_dim, n_new);
++
++                pk = ggml_cont(ctx0, ggml_permute(ctx0, pk, 1, 0, 2, 3));
++                ggml_tensor * pooled_new = ggml_sum_rows(ctx0, ggml_mul(ctx0, probs, pk));
++                pooled_new = ggml_reshape_2d(ctx0, pooled_new, n_idx_dim, n_new);
++                pooled_new = build_norm(pooled_new, layer.indexer_k_norm, layer.indexer_k_norm_b, LLM_NORM, il);
++                pooled_new = ggml_reshape_3d(ctx0, pooled_new, n_idx_dim, 1, n_new);
++                pooled_new = bailing3_rope_leading_norm(ctx0, pooled_new, inp_kpool->new_pool_pos, model, cparams, il);
++                pooled_new = ggml_reshape_2d(ctx0, pooled_new, n_idx_dim, n_new);
++                cb(pooled_new, "indexer_pool_k_new", il);
++
++                ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
++
++                if (!inp_kpool->sparse_active) {
++                    cur = build_attn(inp_attn, nullptr, nullptr,
++                            q, k, kv, nullptr, nullptr, layer.wv_b, kq_scale, il);
++                } else {
++                    ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
++                    pooled = ggml_reshape_3d(ctx0, pooled, n_idx_dim, 1, n_pool);
++                    cb(pooled, "indexer_pool_k", il);
++
++                    ggml_tensor * iq = build_lora_mm(layer.indexer_attn_q_b, q_lora);
++                    iq = ggml_reshape_3d(ctx0, iq, n_idx_dim, n_idx_head, n_tokens);
++                    iq = bailing3_rope_leading_norm(ctx0, iq, inp_pos, model, cparams, il);
++                    cb(iq, "indexer_q", il);
++
++                    ggml_tensor * weights = build_lora_mm(layer.indexer_proj, attn_input);
++                    cb(weights, "indexer_weights", il);
++
++                    ggml_tensor * score = ggml_lightning_indexer(ctx0, iq, pooled, weights, inp_kpool->pool_mask);
++                    cb(score, "indexer_score", il);
++
++                    const int64_t   n_kv       = mctx_lid->get_n_kv();
++                    const ggml_type type_mask  = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
++                    const int64_t   n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
++                    ggml_tensor   * top_k      = ggml_top_k(ctx0, score, n_top_pool);
++
++                    ggml_tensor * sel = nullptr;
++                    if (cparams.fused_top_k_mask) {
++                        ggml_tensor * tail = hparams.indexer_kpool_select_tail ? inp_kpool->tail_idxs : nullptr;
++                        GGML_ASSERT(kpool * n_top_pool + (tail ? tail->ne[0] : 0) == (int64_t) inp_kpool->n_sel);
++
++                        ggml_tensor * keep = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, type_mask, n_kv), 0.0f);
++                        sel = ggml_top_k_mask(ctx0, keep, top_k, score, inp_kpool->pool_idxs, tail);
++                        res->add_fused_node({ LLM_FUSED_OP_TOP_K_MASK, sel, il });
++                        cb(sel, "indexer_sel", il);
++                    } else {
++                        ggml_tensor * sel_score = ggml_get_rows(ctx0,
++                                ggml_reshape_3d(ctx0, score, 1, n_pool, n_tokens), top_k);
++                        ggml_tensor * sel_order = ggml_argsort(ctx0,
++                                ggml_reshape_2d(ctx0, sel_score, n_top_pool, n_tokens), GGML_SORT_ORDER_DESC);
++                        top_k = ggml_get_rows(ctx0,
++                                ggml_reshape_3d(ctx0, ggml_cast(ctx0, top_k, GGML_TYPE_F32), 1, n_top_pool, n_tokens), sel_order);
++                        top_k = ggml_cast(ctx0, ggml_cont(ctx0, ggml_reshape_2d(ctx0, top_k, n_top_pool, n_tokens)), GGML_TYPE_I32);
++                        cb(top_k, "indexer_top_k", il);
++
++                        ggml_tensor * sel_idx = ggml_get_rows(ctx0, inp_kpool->pool_idxs,
++                                ggml_reshape_1d(ctx0, top_k, n_top_pool * n_tokens));
++                        sel_idx = ggml_reshape_2d(ctx0, sel_idx, kpool * n_top_pool, n_tokens);
++                        if (hparams.indexer_kpool_select_tail) {
++                            sel_idx = ggml_concat(ctx0, sel_idx, inp_kpool->tail_idxs, 0);
++                        }
++
++                        const int64_t n_sel = sel_idx->ne[0];
++                        GGML_ASSERT(n_sel == (int64_t) inp_kpool->n_sel);
++                        ggml_build_forward_expand(gf, sel_idx);
++
++                        ggml_tensor * mask_all = ggml_new_tensor_4d(ctx0, type_mask, n_kv + n_sel, 1, 1, 1);
++                        mask_all = ggml_fill(ctx0, mask_all, -INFINITY);
++                        mask_all = ggml_repeat_4d(ctx0, mask_all, n_kv + n_sel, n_tokens, 1, 1);
++                        mask_all = ggml_reshape_3d(ctx0, mask_all, 1, n_kv + n_sel, n_tokens);
++
++                        ggml_tensor * zeros = ggml_new_tensor_4d(ctx0, type_mask, n_sel, 1, 1, 1);
++                        zeros = ggml_fill(ctx0, zeros, 0.0f);
++                        zeros = ggml_repeat_4d(ctx0, zeros, n_sel, n_tokens, 1, 1);
++                        zeros = ggml_reshape_3d(ctx0, zeros, 1, n_sel, n_tokens);
++
++                        GGML_ASSERT(inp_kpool->sel_mask != nullptr && inp_kpool->sel_mask->ne[0] == n_sel && inp_kpool->sel_mask->ne[3] == n_tokens);
++                        ggml_tensor * live  = ggml_reshape_2d(ctx0, ggml_exp(ctx0, inp_kpool->sel_mask), n_sel, n_tokens);
++                        ggml_tensor * dump  = ggml_arange(ctx0, (float) n_kv, (float) (n_kv + n_sel), 1.0f);
++                        ggml_tensor * idx_f = ggml_cast(ctx0, sel_idx, GGML_TYPE_F32);
++                        idx_f   = ggml_add(ctx0, ggml_mul(ctx0, ggml_sub(ctx0, idx_f, dump), live), dump);
++                        sel_idx = ggml_cast(ctx0, idx_f, GGML_TYPE_I32);
++
++                        sel = ggml_set_rows(ctx0, mask_all, zeros, ggml_reshape_3d(ctx0, sel_idx, n_sel, n_tokens, 1));
++                        sel = ggml_view_2d(ctx0, sel, n_kv, n_tokens, sel->nb[2], 0);
++                        sel = ggml_cont(ctx0, sel);
++                        cb(sel, "indexer_sel", il);
++                    }
++
++                    const auto * mctx_mla = mctx_hyb->get_attn();
++                    ggml_tensor * k_cache = mctx_mla->get_k(ctx0, il);
++                    ggml_tensor * v_cache = ggml_view_4d(ctx0, k_cache, kv_lora_rank, k_cache->ne[1], k_cache->ne[2], k_cache->ne[3],
++                            k_cache->nb[1], k_cache->nb[2], k_cache->nb[3], 0);
++
++                    const int64_t n_stream = k_cache->ne[3];
++                    GGML_ASSERT(sel->ne[0] == k_cache->ne[2] && sel->ne[1] % n_stream == 0);
++                    sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1] / n_stream, 1, n_stream);
++
++                    ggml_build_forward_expand(gf, q);
++                    ggml_build_forward_expand(gf, k);
++                    ggml_build_forward_expand(gf, mctx_mla->cpy_k(ctx0, k, inp_attn->get_k_idxs(), il));
++
++                    cb(sel, "kq_mask_csa", il);
++
++                    cur = build_attn_mha(q, k_cache, v_cache, sel, nullptr, nullptr, nullptr, nullptr, layer.wv_b, inp_kpool->n_sel, kq_scale, il);
++                    cb(cur, "kqv_out", il);
++                }
++            } else {
++                cur = build_attn(inp_attn, nullptr, nullptr,
++                        q, k, kv, nullptr, nullptr, layer.wv_b, kq_scale, il);
++            }
+ 
+             ggml_tensor * attn_gate = build_lora_mm(layer.wqkv_gate, attn_input);
+             attn_gate = ggml_sigmoid(ctx0, ggml_reshape_3d(ctx0, attn_gate, 1, n_head, n_tokens));
 diff --git a/src/models/dflash2.cpp b/src/models/dflash2.cpp
 index 66cb1c1798dac5957871c17077943e001a72e9b5..e697ad4f14f0fdc45abdc7fa5fea5f88774eeda5 100644
 --- a/src/models/dflash2.cpp
@@ -79716,6 +80422,17 @@ index 0000000000000000000000000000000000000000..33978f25049e59fd9d38facaa7736119
 +        CHONK_ANALYZER="${PROJECT_SOURCE_DIR}/scripts/analyze_glm54_trace.py")
 +    set_tests_properties(test-chonk-glm54-3a PROPERTIES ENVIRONMENT "LLAMA_MOE_CACHE_WARMUP=0")
 +endif()
+diff --git a/tests/chonk/3b.cmake b/tests/chonk/3b.cmake
+new file mode 100644
+index 0000000000000000000000000000000000000000..a4c9ebfea198e44c6b7357b1387a79e4129f05d0
+--- /dev/null
++++ b/tests/chonk/3b.cmake
+@@ -0,0 +1,5 @@
++if (NOT BUILD_SHARED_LIBS AND NOT LLAMA_USE_SYSTEM_GGML)
++    llama_build_and_test(test-chonk-bailing3-compat.cpp LABEL main LINK llama)
++    target_include_directories(test-chonk-bailing3-compat PRIVATE ${PROJECT_SOURCE_DIR}/src)
++    set_tests_properties(test-chonk-bailing3-compat PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1;LLAMA_MOE_CACHE_WARMUP=0")
++endif()
 diff --git a/tests/chonk/CMakeLists.txt b/tests/chonk/CMakeLists.txt
 new file mode 100644
 index 0000000000000000000000000000000000000000..3be4b5309043151c33412dc668a462ea948b9a69
@@ -81964,6 +82681,631 @@ index 0000000000000000000000000000000000000000..e00661ee1a0050e6b0e153ff090dcc02
 +    test_cases.emplace_back(new test_gated_delta_product(GGML_TYPE_BF16, 24, 512, 1, false));
 +
 +    return test_cases;
++}
+diff --git a/tests/chonk/test-chonk-bailing3-compat.cpp b/tests/chonk/test-chonk-bailing3-compat.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..8e332e40f123bd570364be8d38a844f68a0e9ea8
+--- /dev/null
++++ b/tests/chonk/test-chonk-bailing3-compat.cpp
+@@ -0,0 +1,619 @@
++#include "llama-cpp.h"
++#include "llama-cparams.h"
++#include "llama-ext.h"
++#include "llama-memory.h"
++#include "llama-model.h"
++
++#include "ggml-cpp.h"
++#include "gguf.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <random>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++#undef NDEBUG
++#include <cassert>
++
++namespace {
++
++struct bailing3_cfg {
++    uint32_t n_vocab            = 64;
++    uint32_t n_embd             = 64;
++    uint32_t n_layer            = 4;
++    uint32_t n_nextn            = 0;
++    uint32_t n_layer_dense_lead = 1;
++    uint32_t n_ff               = 64;
++    uint32_t n_ff_exp           = 32;
++    uint32_t n_ff_shexp         = 32;
++    uint32_t n_head             = 4;
++    uint32_t head_dim_kda       = 16;
++    uint32_t d_conv             = 4;
++    uint32_t q_lora_rank        = 32;
++    uint32_t kv_lora_rank       = 32;
++    uint32_t qk_nope            = 16;
++    uint32_t qk_rope            = 16;
++    uint32_t v_head_dim         = 16;
++    uint32_t n_expert           = 8;
++    uint32_t n_expert_used      = 2;
++    uint32_t n_expert_groups    = 2;
++    uint32_t n_group_used       = 1;
++    uint32_t n_ctx              = 512;
++
++    bool     use_mrope          = false;
++    bool     use_indexer        = false;
++    uint32_t indexer_n_head     = 4;
++    uint32_t indexer_head_dim   = 32;
++    uint32_t indexer_top_k      = 16;
++    uint32_t indexer_kpool      = 4;
++    bool     load_mtp           = false;
++
++    std::vector<uint32_t> n_head_kv;
++    std::vector<float>    swiglu_clamp_exp;
++    std::vector<float>    swiglu_clamp_shexp;
++};
++
++static uint64_t fnv1a_hash(const char * s) {
++    uint64_t h = 14695981039346656037ULL;
++    for (const unsigned char * p = (const unsigned char *) s; *p != 0; ++p) {
++        h ^= (uint64_t) *p;
++        h *= 1099511628211ULL;
++    }
++    return h;
++}
++
++static bool ends_with(const std::string & s, const char * suffix) {
++    const size_t n = std::strlen(suffix);
++    return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
++}
++
++static void init_seeded_weights(ggml_tensor * t, void *) {
++    assert(t->type == GGML_TYPE_F32);
++    const std::string name(t->name);
++    std::mt19937_64 rng(fnv1a_hash(t->name));
++    std::vector<float> data((size_t) ggml_nelements(t));
++
++    if (ends_with(name, ".ssm_a")) {
++        std::uniform_real_distribution<float> dist(0.3f, 0.8f);
++        for (float & v : data) {
++            v = dist(rng);
++        }
++    } else if (ends_with(name, "norm.weight") || ends_with(name, "enorm.weight") || ends_with(name, "hnorm.weight")) {
++        std::normal_distribution<float> dist(1.0f, 0.05f);
++        for (float & v : data) {
++            v = dist(rng);
++        }
++    } else if (ends_with(name, ".bias")) {
++        std::normal_distribution<float> dist(0.0f, 0.05f);
++        for (float & v : data) {
++            v = dist(rng);
++        }
++    } else {
++        std::normal_distribution<float> dist(0.0f, 0.1f);
++        for (float & v : data) {
++            v = dist(rng);
++        }
++    }
++
++    ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
++}
++
++static void init_clamp_test_weights(ggml_tensor * t, void *) {
++    assert(t->type == GGML_TYPE_F32);
++    const std::string name(t->name);
++    std::vector<float> data((size_t) ggml_nelements(t), 0.0f);
++
++    if (name == "token_embd.weight" ||
++        ends_with(name, "norm.weight") ||
++        ends_with(name, ".ffn_gate_shexp.weight") ||
++        ends_with(name, ".ffn_up_shexp.weight") ||
++        ends_with(name, ".ffn_gate_exps.weight") ||
++        ends_with(name, ".ffn_up_exps.weight") ||
++        ends_with(name, ".ffn_gate_inp.weight")) {
++        std::fill(data.begin(), data.end(), 1.0f);
++    } else if (name == "output.weight") {
++        std::fill(data.begin(), data.end(), 0.01f);
++    }
++
++    ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
++}
++
++static llama_model_ptr make_bailing3_model(
++        const bailing3_cfg & cfg,
++        llama_model_set_tensor_data_t init_fn,
++        void * init_ud = nullptr) {
++    const uint32_t n_layer_all = cfg.n_layer + cfg.n_nextn;
++
++    gguf_context_ptr ctx(gguf_init_empty());
++    auto key = [](llm_kv k) { return llama_arch_kv_name(LLM_ARCH_BAILINGMOE3, k); };
++    auto u32 = [&](llm_kv k, uint32_t v)     { gguf_set_val_u32(ctx.get(),  key(k).c_str(), v); };
++    auto f32 = [&](llm_kv k, float v)        { gguf_set_val_f32(ctx.get(),  key(k).c_str(), v); };
++    auto bln = [&](llm_kv k, bool v)         { gguf_set_val_bool(ctx.get(), key(k).c_str(), v); };
++    auto str = [&](llm_kv k, const char * v) { gguf_set_val_str(ctx.get(),  key(k).c_str(), v); };
++
++    str(LLM_KV_GENERAL_ARCHITECTURE, llama_arch_name(LLM_ARCH_BAILINGMOE3));
++    str(LLM_KV_TOKENIZER_MODEL,      "no_vocab");
++    u32(LLM_KV_VOCAB_SIZE,           cfg.n_vocab);
++    u32(LLM_KV_CONTEXT_LENGTH,       cfg.n_ctx);
++    u32(LLM_KV_EMBEDDING_LENGTH,     cfg.n_embd);
++    u32(LLM_KV_BLOCK_COUNT,          n_layer_all);
++    if (cfg.n_nextn > 0) {
++        u32(LLM_KV_NEXTN_PREDICT_LAYERS, cfg.n_nextn);
++    }
++    u32(LLM_KV_FEED_FORWARD_LENGTH,             cfg.n_ff);
++    u32(LLM_KV_ATTENTION_HEAD_COUNT,            cfg.n_head);
++
++    std::vector<uint32_t> n_head_kv = cfg.n_head_kv;
++    if (n_head_kv.empty()) {
++        n_head_kv.assign(n_layer_all, 0u);
++        n_head_kv[cfg.n_layer - 1] = 1u;
++        for (uint32_t il = cfg.n_layer; il < n_layer_all; ++il) {
++            n_head_kv[il] = 1u;
++        }
++    }
++    assert(n_head_kv.size() == n_layer_all);
++    gguf_set_arr_data(ctx.get(), key(LLM_KV_ATTENTION_HEAD_COUNT_KV).c_str(),
++            GGUF_TYPE_UINT32, n_head_kv.data(), n_head_kv.size());
++
++    u32(LLM_KV_ATTENTION_KEY_LENGTH,            cfg.kv_lora_rank + cfg.qk_rope);
++    u32(LLM_KV_ATTENTION_KEY_LENGTH_MLA,        cfg.qk_nope + cfg.qk_rope);
++    u32(LLM_KV_ATTENTION_VALUE_LENGTH_MLA,      cfg.v_head_dim);
++    u32(LLM_KV_ATTENTION_KV_LORA_RANK,          cfg.kv_lora_rank);
++    u32(LLM_KV_ATTENTION_Q_LORA_RANK,           cfg.q_lora_rank);
++    u32(LLM_KV_ROPE_DIMENSION_COUNT,            cfg.qk_rope);
++    f32(LLM_KV_ROPE_FREQ_BASE,                  10000.0f);
++    f32(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,     1e-6f);
++    u32(LLM_KV_SSM_CONV_KERNEL,                 cfg.d_conv);
++    u32(LLM_KV_KDA_HEAD_DIM,                    cfg.head_dim_kda);
++    bln(LLM_KV_KDA_SAFE_GATE,                   true);
++    f32(LLM_KV_KDA_GATE_LOWER_BOUND,            -5.0f);
++
++    if (cfg.use_mrope) {
++        const int32_t sections[4] = { 2, 3, 3, 0 };
++        gguf_set_arr_data(ctx.get(), key(LLM_KV_ROPE_DIMENSION_SECTIONS).c_str(),
++                GGUF_TYPE_INT32, sections, 4);
++    }
++
++    u32(LLM_KV_EXPERT_COUNT,                    cfg.n_expert);
++    u32(LLM_KV_EXPERT_USED_COUNT,               cfg.n_expert_used);
++    if (cfg.n_expert_groups > 0) {
++        u32(LLM_KV_EXPERT_GROUP_COUNT,          cfg.n_expert_groups);
++        u32(LLM_KV_EXPERT_GROUP_USED_COUNT,     cfg.n_group_used);
++    }
++    u32(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,        cfg.n_ff_exp);
++    u32(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, cfg.n_ff_shexp);
++    u32(LLM_KV_EXPERT_SHARED_COUNT,               1);
++    u32(LLM_KV_LEADING_DENSE_BLOCK_COUNT,         cfg.n_layer_dense_lead);
++    f32(LLM_KV_EXPERT_WEIGHTS_SCALE,              2.5f);
++    bln(LLM_KV_EXPERT_WEIGHTS_NORM,               true);
++    u32(LLM_KV_EXPERT_GATING_FUNC,                (uint32_t) LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID);
++
++    if (!cfg.swiglu_clamp_exp.empty()) {
++        assert(cfg.swiglu_clamp_exp.size() == n_layer_all);
++        gguf_set_arr_data(ctx.get(), key(LLM_KV_SWIGLU_CLAMP_EXP).c_str(),
++                GGUF_TYPE_FLOAT32, cfg.swiglu_clamp_exp.data(), cfg.swiglu_clamp_exp.size());
++    }
++    if (!cfg.swiglu_clamp_shexp.empty()) {
++        assert(cfg.swiglu_clamp_shexp.size() == n_layer_all);
++        gguf_set_arr_data(ctx.get(), key(LLM_KV_SWIGLU_CLAMP_SHEXP).c_str(),
++                GGUF_TYPE_FLOAT32, cfg.swiglu_clamp_shexp.data(), cfg.swiglu_clamp_shexp.size());
++    }
++
++    if (cfg.use_indexer) {
++        f32(LLM_KV_ATTENTION_LAYERNORM_EPS,             1e-6f);
++        u32(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT,        cfg.indexer_n_head);
++        u32(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH,        cfg.indexer_head_dim);
++        u32(LLM_KV_ATTENTION_INDEXER_TOP_K,             cfg.indexer_top_k);
++        u32(LLM_KV_ATTENTION_INDEXER_KPOOL,             cfg.indexer_kpool);
++        bln(LLM_KV_ATTENTION_INDEXER_KPOOL_SELECT_TAIL, true);
++
++        std::vector<uint32_t> idx_types(cfg.n_layer, 0u);
++        for (uint32_t il = 0; il < cfg.n_layer; ++il) {
++            idx_types[il] = n_head_kv[il] > 0 ? 1u : 0u;
++        }
++        gguf_set_arr_data(ctx.get(), key(LLM_KV_ATTENTION_INDEXER_TYPES).c_str(),
++                GGUF_TYPE_UINT32, idx_types.data(), idx_types.size());
++    }
++
++    ggml_backend_dev_t devs[] = { nullptr };
++    llama_model_params mparams = llama_model_default_params();
++    mparams.n_gpu_layers = 0;
++    mparams.devices      = devs;
++    mparams.load_mtp     = cfg.load_mtp;
++
++    llama_model_ptr model(llama_model_init_from_user(ctx.get(), init_fn, init_ud, mparams));
++    assert(model != nullptr);
++    return model;
++}
++
++static llama_context_params make_cpu_cparams(uint32_t n_ctx, uint32_t n_batch = 64) {
++    llama_context_params cparams = llama_context_default_params();
++    cparams.n_ctx           = n_ctx;
++    cparams.n_batch         = n_batch;
++    cparams.n_ubatch        = n_batch;
++    cparams.n_threads       = 2;
++    cparams.n_threads_batch = 2;
++    cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
++    return cparams;
++}
++
++static std::vector<float> run_sequence(
++        llama_model * model,
++        const std::vector<llama_token> & prefill,
++        const std::vector<llama_token> & decodes,
++        uint32_t n_vocab,
++        uint32_t n_ctx,
++        ggml_backend_sched_eval_callback cb_eval = nullptr,
++        void * cb_ud = nullptr) {
++    llama_context_params cparams = make_cpu_cparams(n_ctx, 64);
++    cparams.cb_eval           = cb_eval;
++    cparams.cb_eval_user_data = cb_ud;
++
++    llama_context_ptr ctx(llama_init_from_model(model, cparams));
++    assert(ctx != nullptr);
++    llama_batch_ext_ptr batch(llama_batch_ext_init(ctx.get()));
++    assert(batch != nullptr);
++
++    std::vector<float> all_logits;
++    llama_pos pos = 0;
++
++    if (!prefill.empty()) {
++        llama_batch_ext_clear(batch.get());
++        for (llama_token tok : prefill) {
++            const int32_t idx = llama_batch_ext_add_token(batch.get(), 0, tok);
++            assert(idx >= 0);
++            assert(llama_batch_ext_set_pos(batch.get(), idx, &pos));
++            pos++;
++            assert(llama_batch_ext_set_output_logits(batch.get(), idx, true));
++        }
++        assert(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
++        for (size_t i = 0; i < prefill.size(); ++i) {
++            const float * logits = llama_get_logits_ith(ctx.get(), (int32_t) i);
++            assert(logits != nullptr);
++            for (uint32_t v = 0; v < n_vocab; ++v) {
++                assert(std::isfinite(logits[v]));
++            }
++            all_logits.insert(all_logits.end(), logits, logits + n_vocab);
++        }
++    }
++
++    for (llama_token tok : decodes) {
++        llama_batch_ext_clear(batch.get());
++        const int32_t idx = llama_batch_ext_add_token(batch.get(), 0, tok);
++        assert(idx >= 0);
++        assert(llama_batch_ext_set_pos(batch.get(), idx, &pos));
++        pos++;
++        assert(llama_batch_ext_set_output_logits(batch.get(), idx, true));
++        assert(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
++        const float * logits = llama_get_logits_ith(ctx.get(), 0);
++        assert(logits != nullptr);
++        for (uint32_t v = 0; v < n_vocab; ++v) {
++            assert(std::isfinite(logits[v]));
++        }
++        all_logits.insert(all_logits.end(), logits, logits + n_vocab);
++    }
++
++    return all_logits;
++}
++
++static float max_abs_diff(const std::vector<float> & a, const std::vector<float> & b) {
++    assert(a.size() == b.size() && !a.empty());
++    float d = 0.0f;
++    for (size_t i = 0; i < a.size(); ++i) {
++        d = std::max(d, std::fabs(a[i] - b[i]));
++    }
++    return d;
++}
++
++static std::vector<llama_token> make_tokens(size_t n, uint32_t n_vocab, uint32_t seed = 5) {
++    std::vector<llama_token> toks;
++    toks.reserve(n);
++    for (size_t i = 0; i < n; ++i) {
++        toks.push_back((llama_token) ((seed + i * 17 + i * i * 3) % n_vocab));
++    }
++    return toks;
++}
++
++static void test_ling32_compat_determinism() {
++    bailing3_cfg cfg;
++    cfg.n_layer            = 4;
++    cfg.n_nextn            = 1;
++    cfg.load_mtp           = true;
++    cfg.use_mrope          = false;
++    cfg.use_indexer        = false;
++    cfg.swiglu_clamp_exp   = { 0.0f, 0.0f, 0.0f, 10.0f, 0.0f };
++    cfg.swiglu_clamp_shexp = { 0.0f, 0.0f, 0.0f, 10.0f, 0.0f };
++
++    llama_model_ptr model = make_bailing3_model(cfg, init_seeded_weights);
++    assert(model->hparams.indexer_head_size == 0);
++    assert(model->hparams.n_layer() == 4);
++    assert(model->hparams.n_layer_nextn == 1);
++    assert(model->hparams.n_expert_groups == 2);
++    assert(model->hparams.n_group_used == 1);
++
++    const auto prefill = make_tokens(8, cfg.n_vocab, 7);
++    const auto decodes = make_tokens(4, cfg.n_vocab, 29);
++
++    const auto logits_a = run_sequence(model.get(), prefill, decodes, cfg.n_vocab, cfg.n_ctx);
++    const auto logits_b = run_sequence(model.get(), prefill, decodes, cfg.n_vocab, cfg.n_ctx);
++    assert(max_abs_diff(logits_a, logits_b) == 0.0f);
++
++    llama_context_params mtp_cparams = make_cpu_cparams(cfg.n_ctx, 32);
++    mtp_cparams.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
++    llama_context_ptr mtp_ctx(llama_init_from_model(model.get(), mtp_cparams));
++    assert(mtp_ctx != nullptr);
++
++    printf("test_ling32_compat_bit_identical: OK\n");
++}
++
++static void test_ling33_phase1_dense_mla() {
++    bailing3_cfg cfg_ref;
++    cfg_ref.n_layer            = 4;
++    cfg_ref.n_nextn            = 0;
++    cfg_ref.use_mrope          = false;
++    cfg_ref.use_indexer        = false;
++    cfg_ref.swiglu_clamp_exp   = { 0.0f, 0.0f, 0.0f, 10.0f };
++    cfg_ref.swiglu_clamp_shexp = { 0.0f, 0.0f, 0.0f, 10.0f };
++
++    bailing3_cfg cfg_p1 = cfg_ref;
++    cfg_p1.use_mrope      = true;
++    cfg_p1.use_indexer    = true;
++    cfg_p1.indexer_top_k  = 256;
++    cfg_p1.indexer_kpool  = 4;
++
++    bailing3_cfg cfg_p2_fit = cfg_p1;
++    cfg_p2_fit.indexer_top_k = 16;
++
++    llama_model_ptr model_ref    = make_bailing3_model(cfg_ref,    init_seeded_weights);
++    llama_model_ptr model_p1     = make_bailing3_model(cfg_p1,     init_seeded_weights);
++    llama_model_ptr model_p2_fit = make_bailing3_model(cfg_p2_fit, init_seeded_weights);
++
++    assert(model_p1->hparams.n_layer_nextn == 0);
++    assert(model_p1->hparams.indexer_head_size == cfg_p1.indexer_head_dim);
++    assert(model_p1->hparams.indexer_kpool == 4);
++    assert(model_p1->hparams.indexer_kpool_by_order);
++    assert(model_p1->hparams.indexer_kpool_select_tail);
++
++    llama_context_params mtp_cparams = make_cpu_cparams(cfg_p1.n_ctx, 32);
++    mtp_cparams.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
++    llama_context_ptr mtp_ctx(llama_init_from_model(model_p1.get(), mtp_cparams));
++    assert(mtp_ctx == nullptr);
++
++    bool threw_mtp = false;
++    try {
++        llama_memory_params mparams = {};
++        mparams.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
++        mparams.type_k   = GGML_TYPE_F16;
++        mparams.type_v   = GGML_TYPE_F16;
++        llama_cparams cparams = {};
++        cparams.n_ctx_seq = cfg_p1.n_ctx;
++        cparams.n_seq_max = 1;
++        llama_memory_i * mem = model_p1->create_memory(mparams, cparams);
++        delete mem;
++    } catch (const std::runtime_error &) {
++        threw_mtp = true;
++    }
++    assert(threw_mtp);
++
++    const auto prefill = make_tokens(12, cfg_ref.n_vocab, 11);
++    const auto decodes = make_tokens(3,  cfg_ref.n_vocab, 41);
++
++    const auto logits_ref    = run_sequence(model_ref.get(),    prefill, decodes, cfg_ref.n_vocab, cfg_ref.n_ctx);
++    const auto logits_p1     = run_sequence(model_p1.get(),     prefill, decodes, cfg_p1.n_vocab,  cfg_p1.n_ctx);
++    const auto logits_p2_fit = run_sequence(model_p2_fit.get(), prefill, decodes, cfg_p2_fit.n_vocab, cfg_p2_fit.n_ctx);
++
++    const float diff_p1 = max_abs_diff(logits_ref, logits_p1);
++    const float diff_p2 = max_abs_diff(logits_ref, logits_p2_fit);
++    assert(diff_p1 < 1e-5f);
++    assert(diff_p2 < 1e-5f);
++
++    printf("test_ling33_phase1_dense_mla: OK (diff_p1=%.2e, diff_p2_fit=%.2e)\n", diff_p1, diff_p2);
++}
++
++struct csa_mask_capture {
++    int64_t target_tok = 22;
++    std::vector<float> row;
++};
++
++static bool capture_csa_mask_cb(ggml_tensor * t, bool ask, void * ud) {
++    if (ask) {
++        return true;
++    }
++    if (std::strcmp(t->name, "kq_mask_csa-0") != 0) {
++        return true;
++    }
++    auto * cap = static_cast<csa_mask_capture *>(ud);
++    if (t->ne[1] <= cap->target_tok) {
++        return true;
++    }
++    const int64_t n_kv = t->ne[0];
++    cap->row.resize((size_t) n_kv);
++    const char * base = (const char *) t->data + cap->target_tok * t->nb[1];
++    if (t->type == GGML_TYPE_F32) {
++        std::memcpy(cap->row.data(), base, (size_t) n_kv * sizeof(float));
++    } else {
++        assert(t->type == GGML_TYPE_F16);
++        const auto * src = (const ggml_fp16_t *) base;
++        for (int64_t j = 0; j < n_kv; ++j) {
++            cap->row[(size_t) j] = ggml_fp16_to_fp32(src[j]);
++        }
++    }
++    return true;
++}
++
++static void test_ling33_phase2_csa_sparse_and_tail() {
++    bailing3_cfg cfg_hyb;
++    cfg_hyb.n_layer            = 4;
++    cfg_hyb.n_nextn            = 0;
++    cfg_hyb.use_mrope          = true;
++    cfg_hyb.use_indexer        = true;
++    cfg_hyb.indexer_top_k      = 16;
++    cfg_hyb.indexer_kpool      = 4;
++    cfg_hyb.swiglu_clamp_exp   = { 0.0f, 0.0f, 0.0f, 10.0f };
++    cfg_hyb.swiglu_clamp_shexp = { 0.0f, 0.0f, 0.0f, 10.0f };
++
++    llama_model_ptr model_hyb = make_bailing3_model(cfg_hyb, init_seeded_weights);
++    const auto prefill_hyb = make_tokens(23, cfg_hyb.n_vocab, 3);
++    const auto decodes_hyb = make_tokens(5,  cfg_hyb.n_vocab, 53);
++    const auto logits_hyb_a = run_sequence(model_hyb.get(), prefill_hyb, decodes_hyb, cfg_hyb.n_vocab, cfg_hyb.n_ctx);
++    const auto logits_hyb_b = run_sequence(model_hyb.get(), prefill_hyb, decodes_hyb, cfg_hyb.n_vocab, cfg_hyb.n_ctx);
++    assert(max_abs_diff(logits_hyb_a, logits_hyb_b) == 0.0f);
++
++    bailing3_cfg cfg_csa;
++    cfg_csa.n_layer            = 1;
++    cfg_csa.n_nextn            = 0;
++    cfg_csa.n_layer_dense_lead = 0;
++    cfg_csa.n_head_kv          = { 1u };
++    cfg_csa.use_mrope          = true;
++    cfg_csa.use_indexer        = true;
++    cfg_csa.indexer_top_k      = 16;
++    cfg_csa.indexer_kpool      = 4;
++
++    llama_model_ptr model_csa = make_bailing3_model(cfg_csa, init_seeded_weights);
++    const auto prefill = make_tokens(23, cfg_csa.n_vocab, 13);
++    const auto decodes = make_tokens(5,  cfg_csa.n_vocab, 37);
++
++    csa_mask_capture cap_base;
++    cap_base.target_tok = 22;
++    const auto logits_base = run_sequence(model_csa.get(), prefill, decodes, cfg_csa.n_vocab, cfg_csa.n_ctx,
++            capture_csa_mask_cb, &cap_base);
++    assert(cap_base.row.size() >= 23);
++
++    int dropped_blk = -1;
++    int kept_blks   = 0;
++    for (int blk = 0; blk < 5; ++blk) {
++        int n_keep = 0;
++        for (int off = 0; off < 4; ++off) {
++            if (cap_base.row[(size_t) (blk * 4 + off)] == 0.0f) {
++                ++n_keep;
++            }
++        }
++        assert(n_keep == 0 || n_keep == 4);
++        if (n_keep == 4) {
++            ++kept_blks;
++        } else {
++            dropped_blk = blk;
++        }
++    }
++    assert(kept_blks == 4 && dropped_blk >= 0);
++    for (int tail = 20; tail < 23; ++tail) {
++        assert(cap_base.row[(size_t) tail] == 0.0f);
++    }
++
++    const size_t tok22_off = 22u * cfg_csa.n_vocab;
++    const std::vector<float> base_tok22(logits_base.begin() + tok22_off, logits_base.begin() + tok22_off + cfg_csa.n_vocab);
++
++    bool verified_dropped = false;
++    for (uint32_t alt = 0; alt < cfg_csa.n_vocab; ++alt) {
++        const size_t pos_drop = (size_t) (dropped_blk * 4);
++        if ((llama_token) alt == prefill[pos_drop]) {
++            continue;
++        }
++        auto mutated = prefill;
++        mutated[pos_drop] = (llama_token) alt;
++
++        csa_mask_capture cap_mut;
++        cap_mut.target_tok = 22;
++        const auto logits_mut = run_sequence(model_csa.get(), mutated, {}, cfg_csa.n_vocab, cfg_csa.n_ctx,
++                capture_csa_mask_cb, &cap_mut);
++        bool still_dropped = true;
++        for (int off = 0; off < 4; ++off) {
++            if (cap_mut.row[(size_t) (dropped_blk * 4 + off)] == 0.0f) {
++                still_dropped = false;
++            }
++        }
++        if (still_dropped) {
++            const std::vector<float> mut_tok22(logits_mut.begin() + tok22_off, logits_mut.begin() + tok22_off + cfg_csa.n_vocab);
++            assert(max_abs_diff(base_tok22, mut_tok22) == 0.0f);
++            verified_dropped = true;
++            break;
++        }
++    }
++    assert(verified_dropped);
++
++    auto mut_tail = prefill;
++    mut_tail[20] = (mut_tail[20] + 1) % (llama_token) cfg_csa.n_vocab;
++    const auto logits_tail = run_sequence(model_csa.get(), mut_tail, {}, cfg_csa.n_vocab, cfg_csa.n_ctx);
++    const std::vector<float> tail_tok22(logits_tail.begin() + tok22_off, logits_tail.begin() + tok22_off + cfg_csa.n_vocab);
++    assert(max_abs_diff(base_tok22, tail_tok22) > 1e-4f);
++
++    printf("test_ling33_phase2_csa_sparse_and_tail: OK (dropped_blk=%d)\n", dropped_blk);
++}
++
++struct clamp_capture {
++    float shexp_unclamped = 0.0f;
++    float exp_unclamped   = 0.0f;
++    float shexp_clamped   = 0.0f;
++    float exp_clamped     = 0.0f;
++    bool  got_shexp_0     = false;
++    bool  got_exp_0       = false;
++    bool  got_shexp_1     = false;
++    bool  got_exp_1       = false;
++};
++
++static bool capture_clamp_cb(ggml_tensor * t, bool ask, void * ud) {
++    if (ask) {
++        return true;
++    }
++    auto * cap = static_cast<clamp_capture *>(ud);
++    if (std::strcmp(t->name, "ffn_swiglu-0") == 0) {
++        cap->shexp_unclamped = ((const float *) t->data)[0];
++        cap->got_shexp_0 = true;
++    } else if (std::strcmp(t->name, "ffn_moe_swiglu-0") == 0) {
++        cap->exp_unclamped = ((const float *) t->data)[0];
++        cap->got_exp_0 = true;
++    } else if (std::strcmp(t->name, "ffn_swiglu_limited-1") == 0) {
++        cap->shexp_clamped = ((const float *) t->data)[0];
++        cap->got_shexp_1 = true;
++    } else if (std::strcmp(t->name, "ffn_moe_swiglu_limited-1") == 0) {
++        cap->exp_clamped = ((const float *) t->data)[0];
++        cap->got_exp_1 = true;
++    }
++    return true;
++}
++
++static void test_ling33_swiglu_clamp_math() {
++    bailing3_cfg cfg;
++    cfg.n_layer            = 2;
++    cfg.n_nextn            = 0;
++    cfg.n_layer_dense_lead = 0;
++    cfg.n_head_kv          = { 1u, 1u };
++    cfg.n_expert           = 4;
++    cfg.n_expert_used      = 2;
++    cfg.n_expert_groups    = 0;
++    cfg.n_group_used       = 0;
++    cfg.use_mrope          = false;
++    cfg.use_indexer        = false;
++    cfg.swiglu_clamp_exp   = { 0.0f, 10.0f };
++    cfg.swiglu_clamp_shexp = { 0.0f, 10.0f };
++
++    llama_model_ptr model = make_bailing3_model(cfg, init_clamp_test_weights);
++
++    clamp_capture cap;
++    (void) run_sequence(model.get(), { 0 }, {}, cfg.n_vocab, cfg.n_ctx, capture_clamp_cb, &cap);
++
++    assert(cap.got_shexp_0 && cap.got_exp_0 && cap.got_shexp_1 && cap.got_exp_1);
++    assert(cap.shexp_unclamped > 4000.0f);
++    assert(cap.exp_unclamped   > 4000.0f);
++    assert(std::fabs(cap.shexp_clamped - 100.0f) < 1e-2f);
++    assert(std::fabs(cap.exp_clamped   - 100.0f) < 1e-2f);
++
++    printf("test_ling33_swiglu_clamp_math: OK (unclamped=%.1f/%.1f, clamped=%.2f/%.2f)\n",
++            cap.shexp_unclamped, cap.exp_unclamped, cap.shexp_clamped, cap.exp_clamped);
++}
++
++}
++
++int main() {
++    test_ling32_compat_determinism();
++    test_ling33_phase1_dense_mla();
++    test_ling33_phase2_csa_sparse_and_tail();
++    test_ling33_swiglu_clamp_math();
++    printf("test-chonk-bailing3-compat: ALL PASSED\n");
++    return 0;
 +}
 diff --git a/tests/chonk/test-chonk-bevy-wave.cpp b/tests/chonk/test-chonk-bevy-wave.cpp
 new file mode 100644
