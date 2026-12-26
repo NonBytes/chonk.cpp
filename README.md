@@ -100,7 +100,7 @@ Use `chonk run ling33 --force-draft` to add the [DSpark draft](https://huggingfa
 
 | File | Size | SHA-256 | Notes |
 | - | - | - | - |
-| [`Ling-3.3-flash-dspark-Q4_K_M.gguf`](https://huggingface.co/V3sr/Ling-3.3-flash-dspark-chonk-GGUF/resolve/main/Ling-3.3-flash-dspark-Q4_K_M.gguf) | 3.67 GiB (3,941,250,496 B) | `fe1f3cecf7923b8d93dd584f56a9132cb7dee2fa6b066f23bdebb5b2c69a2f86` | Optional DSpark draft |
+| [`Ling-3.3-flash-dspark-Q4_K_M.gguf`](https://huggingface.co/V3sr/Ling-3.3-flash-dspark-chonk-GGUF/resolve/6c9c4f97d8e694b4e2470ede1541695f27a9a2b3/Ling-3.3-flash-dspark-Q4_K_M.gguf) | 3.55 GiB (3,806,780,960 B) | `ec30e87346260e0c7ee26fd95eae20da6370d46346a68fcaf075c447b8ec7230` | Optional DSpark draft |
 
 </details>
 

@@ -146,8 +146,10 @@ def test_catalog_matches_the_readme():
             if f.sha256 is None:
                 continue
             repo = f.source_repo or pack.repo
-            row = next(line for line in readme.splitlines() if f"{repo}/resolve/main/{f.name})" in line and "`" in line
-                       and f.sha256 in line)
+            revs = (f.revision, "main") if f.revision else ("main",)
+            row = next(line for line in readme.splitlines()
+                       if any(f"{repo}/resolve/{rev}/{f.name})" in line for rev in revs)
+                       and "`" in line and f.sha256 in line)
             assert f"{f.size:,}" in row, f.name
 
 

@@ -18,7 +18,9 @@ LING_REPO = "V3sr/Ling-3.3-flash-chonk-GGUF"
 LING_SHARDS = [f"Ling-3.3-flash-IQ2_XS-Q6p-{i:05d}-of-00014.gguf" for i in range(1, 15)]
 LING_DRAFT = "Ling-3.3-flash-dspark-Q4_K_M.gguf"
 LING_SOURCE = "V3sr/Ling-3.3-flash-dspark-chonk-GGUF"
-LING_REV = "1bc644c7ff3626e38b298602561016ce16656721"
+LING_REV = "6c9c4f97d8e694b4e2470ede1541695f27a9a2b3"
+LING_DRAFT_SIZE = 3806780960
+LING_DRAFT_SHA = "ec30e87346260e0c7ee26fd95eae20da6370d46346a68fcaf075c447b8ec7230"
 
 
 def unexpected(*args, **kwargs):
@@ -126,6 +128,7 @@ def test_forced_companion_preview(capsys, alias, flags, name, source, revision, 
     assert (value(cmd, "--spec-type"), value(cmd, "--spec-draft-n-max")) == (spec, depth)
     assert Path(value(cmd, "-m")) == Path(targets[0]["path"])
     if alias == "ling33":
+        assert (draft["size"], draft["sha256"]) == (LING_DRAFT_SIZE, LING_DRAFT_SHA)
         assert [f["name"] for f in targets] == LING_SHARDS
         assert "requested=auto backend=cuda reason=hub_compat" in line
     else:
