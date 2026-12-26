@@ -1499,3 +1499,101 @@ def test_linux_shell_scripts_syntax_and_lf() -> None:
         assert b"\r\n" not in raw, f"{script.name} must use LF line endings for Linux"
         proc = subprocess.run([bash_exe, "-n", str(script)], capture_output=True, text=True, check=False)
         assert proc.returncode == 0, f"bash -n failed for {script}: {proc.stderr}"
+
+
+@pytest.mark.parametrize("extra_kw", [{"disk_stream": True}, {"pin_experts": True}])
+def test_windows_mmap_host_tier_suppression_emits_zero(extra_kw: dict[str, object]) -> None:
+    plan = cl.create_launch_plan(
+        bin_dir=Path("bin"),
+        model=Path("Hy4.1-flash-Q4_K_M-00001-of-00002.gguf"),
+        os_override="windows",
+        vram_tier="24GB",
+        moe_cache_host_mib=12288,
+        threads=8,
+        dry_run=True,
+        **extra_kw,
+    )
+    assert plan.cmd[plan.cmd.index("-lm") + 1] == "mmap"
+    assert plan.cmd[plan.cmd.index("--moe-cache-host-mib") + 1] == "0"
+    assert any("[chonk] WARNING:" in n and "-lm mmap" in n for n in plan.notes)
+    assert not any("dynamic host-RAM expert cache budget" in n for n in plan.notes)
+
+
+def test_windows_mmap_host_tier_override_and_linux_keep_budget() -> None:
+    forced = cl.create_launch_plan(
+        bin_dir=Path("bin"),
+        model=Path("Hy4.1-flash-Q4_K_M-00001-of-00002.gguf"),
+        os_override="windows",
+        vram_tier="24GB",
+        disk_stream=True,
+        moe_cache_host_mib=12288,
+        force_host_tier=True,
+        threads=8,
+        dry_run=True,
+    )
+    assert forced.cmd[forced.cmd.index("--moe-cache-host-mib") + 1] == "12288"
+
+    linux_plan = cl.create_launch_plan(
+        bin_dir=Path("bin"),
+        model=Path("Hy4.1-flash-Q4_K_M-00001-of-00002.gguf"),
+        os_override="linux",
+        vram_tier="24GB",
+        disk_stream=True,
+        moe_cache_host_mib=12288,
+        threads=8,
+        dry_run=True,
+    )
+    assert linux_plan.cmd[linux_plan.cmd.index("--moe-cache-host-mib") + 1] == "12288"
+
+
+@pytest.mark.parametrize("name", [
+    "Ling-3.3-flash-dspark-Q4_K_M.gguf",
+    "dspark-foo.gguf",
+    "model_dspark.gguf",
+    "sub/dspark-Q8_0.gguf",
+    "Ling-3.3-flash-DSPARK-Q4_K_M.gguf",
+])
+def test_companion_regex_matches_dspark_variants(name: str) -> None:
+    assert cl._COMPANION_RE.search(name) is not None
+
+
+@pytest.mark.parametrize("name", [
+    "Ling-3.3-flash-IQ2_XS-Q6p-00001-of-00014.gguf",
+    "spark-model-Q4_K_M.gguf",
+    "goodspark-Q4_K_M.gguf",
+    "dsparkle-Q4_K_M.gguf",
+])
+def test_companion_regex_ignores_non_dspark_targets(name: str) -> None:
+    assert cl._COMPANION_RE.search(name) is None
+
+
+def test_hub_selection_picks_target_over_dspark_companion() -> None:
+    shards = [
+        cl.HubFile(f"Ling-3.3-flash-IQ2_XS-Q6p-{i:05d}-of-00014.gguf", 1, "0" * 64)
+        for i in range(1, 15)
+    ]
+    dspark = cl.HubFile("Ling-3.3-flash-dspark-Q4_K_M.gguf", 1, "0" * 64)
+
+    picked_all, _ = cl._select_hub_files(
+        "V3sr/Ling-3.3-flash-chonk-GGUF",
+        "",
+        [dspark, *shards],
+        split_ok=False,
+    )
+    assert [f.name for f in picked_all] == [f.name for f in shards]
+
+    picked_first, _ = cl._select_hub_files(
+        "V3sr/Ling-3.3-flash-chonk-GGUF",
+        "",
+        [dspark, shards[0]],
+        split_ok=True,
+    )
+    assert [f.name for f in picked_first] == ["Ling-3.3-flash-IQ2_XS-Q6p-00001-of-00014.gguf"]
+
+    with pytest.raises(cl.LaunchConfigError, match="has no file for 'Q4_K_M'"):
+        cl._select_hub_files(
+            "V3sr/Ling-3.3-flash-chonk-GGUF",
+            "Q4_K_M",
+            [dspark, *shards],
+            split_ok=False,
+        )

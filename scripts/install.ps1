@@ -45,10 +45,6 @@ if ([string]::IsNullOrWhiteSpace($InstallDir)) {
 
 $installMarker = ".chonk-install"
 
-# The install dir is wiped on (re)install, so refuse a drive root, the user
-# profile or one of its parents, a file, or a non-empty folder that is not a
-# chonk install (marker file, or chonk_launch.py + bin\llama-server.exe from
-# installs made before the marker existed).
 function Assert-ChonkInstallDir([string]$Dir) {
     if ([string]::IsNullOrWhiteSpace($Dir)) { throw "Install dir is empty." }
     $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Dir)
@@ -71,8 +67,49 @@ function Assert-ChonkInstallDir([string]$Dir) {
         $hasLauncher = (Test-Path -LiteralPath (Join-Path $full "chonk_launch.py")) -and (Test-Path -LiteralPath (Join-Path $full "bin\llama-server.exe"))
         $isChonk = (Test-Path -LiteralPath (Join-Path $full $installMarker)) -or $hasLauncher
         if ($hasItems -and -not $isChonk) {
-            throw "Install dir '$Dir' is not empty and does not look like a chonk install; refusing to delete it. Pick another -InstallDir or remove it yourself."
+            throw "Install dir '$Dir' is not empty and does not look like a chonk install; refusing to install there. Pick another -InstallDir or remove it yourself."
         }
+    }
+}
+
+function Update-ChonkInstall($stageDir, $installFull, $backupDir) {
+    $changes = New-Object System.Collections.Stack
+    try {
+        foreach ($entry in (Get-ChildItem -LiteralPath $stageDir -Recurse -Force | Sort-Object FullName)) {
+            $relative = $entry.FullName.Substring($stageDir.Length + 1)
+            $target = Join-Path $installFull $relative
+            $existing = Get-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue
+            if ($existing -and ($existing.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw "Refusing to update a linked path: $target"
+            }
+            if ($entry.PSIsContainer) {
+                if ($existing -and $existing.PSIsContainer) { continue }
+                [IO.Directory]::CreateDirectory($target) | Out-Null
+                $changes.Push(@{Target=$target; Directory=$true})
+            } else {
+                $saved = $null
+                if ($existing) {
+                    if ($existing.PSIsContainer) { throw "Refusing to replace a directory: $target" }
+                    $saved = Join-Path $backupDir $relative
+                    [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($saved)) | Out-Null
+                    [IO.File]::Replace($entry.FullName, $target, $saved)
+                } else {
+                    [IO.File]::Move($entry.FullName, $target)
+                }
+                $changes.Push(@{Target=$target; Backup=$saved; Source=$entry.FullName})
+            }
+        }
+    } catch {
+        foreach ($change in $changes) {
+            if ($change.Directory) {
+                [IO.Directory]::Delete($change.Target)
+            } elseif ($change.Backup) {
+                [IO.File]::Replace($change.Backup, $change.Target, $change.Source)
+            } else {
+                [IO.File]::Move($change.Target, $change.Source)
+            }
+        }
+        throw
     }
 }
 
@@ -167,7 +204,8 @@ if (-not $pyExe) {
 }
 
 $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("chonk_install_" + [System.Guid]::NewGuid().ToString("N"))
-New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+New-Item -ItemType Directory -Path $tmpDir | Out-Null
+$stageDir = $null
 
 try {
     $sumsPath = Join-Path $tmpDir "SHA256SUMS.txt"
@@ -219,11 +257,12 @@ try {
     if (-not (Test-Path -LiteralPath $installParent)) {
         New-Item -ItemType Directory -Force -Path $installParent | Out-Null
     }
-    $runNonce = [System.Guid]::NewGuid().ToString("N").Substring(0, 8)
-    $stageDir = "$installFull.stage.$runNonce"
-    $backupDir = "$installFull.bak.$runNonce"
-
-    New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+    $stagePath = [IO.Path]::Combine($installParent, [Guid]::NewGuid().ToString("N"))
+    $backupDir = [IO.Path]::Combine($installParent, [Guid]::NewGuid().ToString("N"))
+    $stageDir = (New-Item -ItemType Directory -Path $stagePath).FullName
+    if (Get-ChildItem -LiteralPath $bundleRoot -Filter "*.gguf" -Recurse -Force) {
+        throw "Refusing to install a bundle containing model files."
+    }
     Copy-Item -Path (Join-Path $bundleRoot "*") -Destination $stageDir -Recurse -Force
     Set-Content -LiteralPath (Join-Path $stageDir $installMarker) -Value "chonk.cpp $Version $effBackend" -Encoding ASCII
 
@@ -236,24 +275,24 @@ exit /b %ERRORLEVEL%
 "@
     Set-Content -LiteralPath (Join-Path $stageDir "bin\chonk.cmd") -Value $cmdShim -Encoding OEM
 
-    $movedExisting = $false
-    try {
-        if (Test-Path -LiteralPath $installFull) {
-            Move-Item -LiteralPath $installFull -Destination $backupDir
-            $movedExisting = $true
+    if (Test-Path -LiteralPath $installFull) {
+        New-Item -ItemType Directory -Path $backupDir | Out-Null
+        try {
+            Update-ChonkInstall $stageDir $installFull $backupDir
+        } catch {
+            if (Get-ChildItem -LiteralPath $backupDir -File -Recurse -Force) {
+                Write-Warning "Rollback incomplete. Previous files retained in $backupDir"
+            } else {
+                Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+            throw
         }
-        Move-Item -LiteralPath $stageDir -Destination $installFull
-    } catch {
-        if (Test-Path -LiteralPath $stageDir) {
-            Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
-        }
-        if ($movedExisting -and (Test-Path -LiteralPath $backupDir) -and -not (Test-Path -LiteralPath $installFull)) {
-            Move-Item -LiteralPath $backupDir -Destination $installFull -ErrorAction SilentlyContinue
-        }
-        throw
-    }
-    if (Test-Path -LiteralPath $backupDir) {
         Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $backupDir) {
+            Write-Warning "Upgrade succeeded, but locked previous binaries remain in $backupDir; remove it after stopping chonk."
+        }
+    } else {
+        Move-Item -LiteralPath $stageDir -Destination $installFull
     }
 
     $userPath = [Environment]::GetEnvironmentVariable("PATH", "User")
@@ -281,6 +320,9 @@ exit /b %ERRORLEVEL%
 } finally {
     $ErrorActionPreference = $prevErrorAction
     [Net.ServicePointManager]::SecurityProtocol = $prevTls
+    if ($stageDir -and (Test-Path -LiteralPath $stageDir)) {
+        Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
     if (Test-Path -LiteralPath $tmpDir) {
         Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
     }

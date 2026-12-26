@@ -53,10 +53,12 @@ Invoke-WebRequest https://github.com/V3sr/chonk.cpp/releases/download/v2.4.2/SHA
 Get-ChildItem chonk-*.zip | ForEach-Object { if (Select-String -Quiet -SimpleMatch (Get-FileHash $_).Hash SHA256SUMS.txt) { "OK $_" } else { "MISMATCH $_" } }
 ```
 
-Extract the archive, put the GGUFs in `models/` and run the launcher from the archive root.
+Store `.gguf` models outside the install directory (e.g. `~/models` or `D:\models`). The installers in this checkout preserve unmanaged files during upgrades.
+
+Extract the archive and run the launcher from the archive root.
 
 ```bash
-python chonk_launch.py -m models/NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4.gguf -md models/mtp-NemoChonk-Nano-Q3Kout-Q2Kexp.gguf --bin-dir bin --preset auto
+python chonk_launch.py -m ~/models/NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4.gguf -md ~/models/mtp-NemoChonk-Nano-Q3Kout-Q2Kexp.gguf --bin-dir bin --preset auto
 ```
 
 </details>
@@ -347,7 +349,7 @@ Quant-vs-BF16 KLD for Hy4.1-flash IQ2_M-Q6p is not measured yet.
 <details><summary>Implementation, source builds and receipts</summary>
 
 - **Source.** [C++ and CUDA](csrc/) cover the expert cache, graph selector, GDP3 snapshots and greedy decode. Run the [host self-test](csrc/chonk_selftest.cpp) with a C++17 compiler, without weights or a GPU.
-- **Patch.** Apply [patches/chonk-v2.4.patch](patches/chonk-v2.4.patch) to `llama.cpp` `5090ef2882aa8c665218b633b840ef48afd186c0` to reproduce `9d1e4d422b7c6b315e66b0a0f1ab776831a02939`.
+- **Patch.** Apply [patches/chonk-v2.4.patch](patches/chonk-v2.4.patch) to `llama.cpp` `5090ef2882aa8c665218b633b840ef48afd186c0` to reproduce `18320f86ab301492607ae1696164cae87e1a8476`.
 - **Upstream.** The patch includes [sparse attention](https://github.com/ggml-org/llama.cpp/pull/35176), [GLM-5.4](https://github.com/ggml-org/llama.cpp/pull/35707) and DFlash-2 block controls (`--[no-]spec-draft-full-block`).
 - **Linux build.** Run `bash scripts/build_linux_cuda.sh --v2.4 --portable` in the tagged checkout. See [benchmarks and Windows checks](docs/BENCHMARKS.md) and [archived receipts](docs/receipts/).
 

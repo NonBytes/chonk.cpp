@@ -194,7 +194,7 @@ def test_windows_mmap_omits_host_tier_with_warning(extra_kw):
         **extra_kw,
     )
     assert value(p, "-lm") == "mmap"
-    assert "--moe-cache-host-mib" not in p.cmd
+    assert value(p, "--moe-cache-host-mib") == "0"
     assert any(
         n.startswith("[chonk] WARNING:") and "-lm mmap" in n and "37x" in n
         for n in p.notes
@@ -216,7 +216,7 @@ def test_windows_auto_forced_disk_stream_omits_host_tier(monkeypatch):
     )
     assert value(p, "-lm") == "mmap"
     assert p.env.get("LLAMA_MOE_CACHE_WILLNEED") == "1"
-    assert "--moe-cache-host-mib" not in p.cmd
+    assert value(p, "--moe-cache-host-mib") == "0"
     assert any(
         n.startswith("[chonk] WARNING:") and "-lm mmap" in n and "37x" in n
         for n in p.notes
@@ -308,7 +308,7 @@ def test_windows_host_tier_guard_cli_roundtrip(capsys):
     assert rc1 == 0
     out1 = capsys.readouterr()
     payload1 = json.loads(out1.out)
-    assert "--moe-cache-host-mib" not in payload1["cmd"]
+    assert payload1["cmd"][payload1["cmd"].index("--moe-cache-host-mib") + 1] == "0"
     assert "[chonk] WARNING:" in out1.err and "37x" in out1.err
 
     # With --nvme-direct-decode on -> passes through cleanly

@@ -189,15 +189,25 @@ _LING33_INDEXERS = {
 _LING33 = _LING32 | _LING33_INDEXERS
 
 
+def _ling_dims(name: str) -> tuple[int, ...]:
+    if name.endswith(("attn_k_b.weight", "attn_v_b.weight", "ffn_up_exps.weight")):
+        return (64, 512, 32)
+    if name.endswith(("k_norm.weight", "k_norm.bias", "attn_norm.weight", "exp_probs_b.bias", "exp_probs_b")):
+        return (128,)
+    return (256, 128)
+
+
 def _ling_header(
     path: Path,
     types: dict[str, int],
     extra_kv: list[tuple[str, int, bytes]] | None = None,
+    dims_override: dict[str, tuple[int, ...]] | None = None,
 ) -> Path:
+    overrides = dims_override or {}
     return write_synthetic_gguf(
         path,
         arch="bailingmoe3",
-        tensors=[(name, (256,), dtype) for name, dtype in types.items()],
+        tensors=[(name, overrides.get(name, _ling_dims(name)), dtype) for name, dtype in types.items()],
         extra_kv=extra_kv,
     )
 
@@ -344,6 +354,147 @@ def test_other_arch_allows_quantized_gates_and_partial_indexers(tmp_path, capsys
         ],
     )
     _lint_json(capsys, path, expected=0)
+
+
+def test_conflicting_archs_across_shards_fails_closed(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    s1 = write_synthetic_gguf(
+        tmp_path / "shard1.gguf",
+        arch="bailingmoe3",
+        tensors=[("blk.0.attn_norm.weight", (256,), 0)],
+    )
+    s2 = write_synthetic_gguf(
+        tmp_path / "shard2.gguf",
+        arch="hy_v4_flash",
+        tensors=[("blk.1.attn_norm.weight", (256,), 0)],
+    )
+    report = _lint_json(capsys, s1, s2, expected=1)
+    assert len(report["conflicting_archs"]) == 2
+    joined = " ".join(report["conflicting_archs"])
+    assert "bailingmoe3" in joined and "hy_v4_flash" in joined
+
+    s_none = write_synthetic_gguf(
+        tmp_path / "shard_none.gguf",
+        arch=None,
+        tensors=[("blk.1.attn_norm.weight", (256,), 0)],
+    )
+    ok_report = _lint_json(capsys, s1, s_none, expected=0)
+    assert not ok_report["conflicting_archs"]
+
+
+def test_duplicate_tensors_within_and_across_shards_fail_closed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    dup_single = write_synthetic_gguf(
+        tmp_path / "dup_single.gguf",
+        arch="hy_v4_flash",
+        tensors=[
+            ("blk.0.attn_norm.weight", (256,), 0),
+            ("blk.0.attn_norm.weight", (256,), 0),
+        ],
+    )
+    rep_single = _lint_json(capsys, dup_single, expected=1)
+    assert len(rep_single["duplicate_tensors"]) == 1
+    assert "blk.0.attn_norm.weight" in rep_single["duplicate_tensors"][0]
+
+    s1 = write_synthetic_gguf(
+        tmp_path / "s1.gguf",
+        arch="hy_v4_flash",
+        tensors=[("blk.0.attn_norm.weight", (256,), 0)],
+    )
+    s2 = write_synthetic_gguf(
+        tmp_path / "s2.gguf",
+        arch="hy_v4_flash",
+        tensors=[("blk.0.attn_norm.weight", (256,), 0)],
+    )
+    rep_multi = _lint_json(capsys, s1, s2, expected=1)
+    assert len(rep_multi["duplicate_tensors"]) == 1
+    assert "s1.gguf" in rep_multi["duplicate_tensors"][0]
+    assert "s2.gguf" in rep_multi["duplicate_tensors"][0]
+
+
+@pytest.mark.parametrize("tensor_name,bad_dims", [
+    ("blk.7.indexer.k_norm.weight", (1,)),
+    ("blk.7.indexer.k_norm.weight", (0,)),
+    ("blk.7.indexer.k_norm.weight", (128, 2)),
+    ("blk.7.indexer.k_norm.bias", (1,)),
+    ("blk.7.indexer.attn_q_b.weight", (256,)),
+    ("blk.7.indexer.attn_q_b.weight", (256, 1)),
+    ("blk.7.indexer.attn_k.weight", (1,)),
+    ("blk.7.indexer.attn_k.weight", (0, 128)),
+    ("blk.7.indexer.proj.weight", (256, 1)),
+    ("blk.7.indexer_compressor_gate.weight", (256,)),
+    ("blk.7.indexer_compressor_ape.weight", (128, 1)),
+    ("blk.7.attn_k_b.weight", (64, 512)),
+    ("blk.7.attn_k_b.weight", (64, 512, 1)),
+    ("blk.7.attn_v_b.weight", (1,)),
+    ("blk.7.attn_v_b.weight", (64, 0, 32)),
+])
+def test_bailingmoe3_invalid_csa_tensor_dims_fail_closed(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    tensor_name: str,
+    bad_dims: tuple[int, ...],
+) -> None:
+    path = _ling_header(tmp_path / "bad_dims.gguf", _LING33, dims_override={tensor_name: bad_dims})
+    report = _lint_json(capsys, path, expected=1)
+    assert len(report["invalid_bailing3_csa_dims"]) == 1
+    assert tensor_name in report["invalid_bailing3_csa_dims"][0]
+
+
+def test_dflash_f32_gates_pass_and_optional_absent_passes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    full = write_synthetic_gguf(
+        tmp_path / "dflash_ok.gguf",
+        arch="dflash",
+        tensors=[
+            ("blk.0.attn_norm.weight", (256,), 0),
+            ("blk.0.attn_q.weight", (256, 256), 12),
+            ("blk.0.attn_gate.weight", (256, 16), 0),
+            ("conf_proj.weight", (320, 1), 0),
+            ("conf_proj.bias", (1,), 0),
+        ],
+    )
+    ok_full = _lint_json(capsys, full, expected=0)
+    assert not ok_full["non_f32_small_gates"]
+
+    minimal = write_synthetic_gguf(
+        tmp_path / "dflash_min.gguf",
+        arch="dflash",
+        tensors=[
+            ("blk.0.attn_norm.weight", (256,), 0),
+            ("blk.0.attn_q.weight", (256, 256), 12),
+        ],
+    )
+    _lint_json(capsys, minimal, expected=0)
+
+
+@pytest.mark.parametrize("tensor_name,dims,dtype", [
+    ("blk.0.attn_gate.weight", (256, 16), 1),
+    ("blk.0.attn_gate.weight", (256, 16), 14),
+    ("conf_proj.weight", (320, 1), 1),
+    ("conf_proj.weight", (320, 1), 8),
+    ("conf_proj.bias", (1,), 30),
+])
+def test_dflash_non_f32_attn_gate_and_conf_proj_fail_closed(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    tensor_name: str,
+    dims: tuple[int, ...],
+    dtype: int,
+) -> None:
+    path = write_synthetic_gguf(
+        tmp_path / "dflash_bad.gguf",
+        arch="dflash",
+        tensors=[
+            ("blk.0.attn_norm.weight", (256,), 0),
+            (tensor_name, dims, dtype),
+        ],
+    )
+    report = _lint_json(capsys, path, expected=1)
+    assert report["non_f32_small_gates"] == [
+        f"{tensor_name}={lgs.GGML_TYPE_NAMES[dtype]} (expected F32)"
+    ]
 
 
 def test_linter_file_is_pure_ascii_and_lf() -> None:

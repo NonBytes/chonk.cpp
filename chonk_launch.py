@@ -2967,7 +2967,7 @@ def create_launch_plan(
         nvme_direct_decode_active=nvme_direct_active,
         force_host_tier=force_host_tier,
     )
-    eff_moe_cache_host_mib = None if suppress_host_tier else moe_cache_host_mib
+    eff_moe_cache_host_mib = 0 if suppress_host_tier else moe_cache_host_mib
     if host_tier_warn:
         notes.append(host_tier_warn)
     pin_env, pin_notes = plan_pin_budget(pin_budget_gib, profile, load_mode)
@@ -3095,7 +3095,7 @@ def create_launch_plan(
                 "[chonk] Hy4.1-flash keeps --chonk-fast routing fail-closed on its unverified router "
                 "unless CHONK_FAST_ALLOW_UNVERIFIED_ROUTER=1 is also set."
             )
-    if eff_moe_cache_host_mib is not None:
+    if eff_moe_cache_host_mib is not None and not suppress_host_tier:
         notes.append(
             f"[chonk] --moe-cache-host-mib {eff_moe_cache_host_mib}: dynamic host-RAM expert cache budget "
             "(for >RAM models like GLM-5.4 or Hy4.1-flash). Needs a v2.4.0 engine."
@@ -3506,7 +3506,7 @@ HF_URL = "https://huggingface.co"
 _HF_FLAG_RE = re.compile(r"--?hf")
 _HF_REPO_RE = re.compile(r"(\w[\w.-]*/\w[\w.-]*)(?::([\w.-]+))?", re.ASCII)
 # Files next to a model that are not the model. A quant tag alone would match some of them.
-_COMPANION_RE = re.compile(r"mmproj|imatrix|(^|/)(mtp-|dflash|dfly|draft|eagle3|adapters/|lora)|[-_.]draft[-_.]|[-_.]dfly", re.IGNORECASE)
+_COMPANION_RE = re.compile(r"mmproj|imatrix|(^|/)(mtp-|dflash|dfly|draft|eagle3|adapters/|lora)|[-_.]draft[-_.]|[-_.]dfly|(?:^|[-_./])dspark(?:[-_./]|$)", re.IGNORECASE)
 _SHARD_RE = re.compile(r"-(\d{5})-of-(\d{5})(?=\.gguf$)", re.IGNORECASE)
 
 

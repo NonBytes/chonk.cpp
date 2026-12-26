@@ -38,10 +38,6 @@ fail() {
   exit "${2:-1}"
 }
 
-# The install dir gets `rm -rf`'d on (re)install, so refuse anything that isn't
-# clearly ours: empty, /, $HOME or one of its parents, a non-directory, or a
-# non-empty directory without our marker file. Installs made before the marker
-# existed are recognised by chonk_launch.py + bin/llama-server.
 check_install_dir() {
   if [ -z "$1" ]; then
     echo "error: install dir is empty" >&2
@@ -61,7 +57,7 @@ check_install_dir() {
   if [ -d "${resolved}" ] && [ -n "$(ls -A -- "${resolved}" 2>/dev/null)" ] \
     && [ ! -f "${resolved}/${INSTALL_MARKER}" ] \
     && { [ ! -f "${resolved}/chonk_launch.py" ] || [ ! -e "${resolved}/bin/llama-server" ]; }; then
-    echo "error: install dir '$1' is not empty and doesn't look like a chonk install; refusing to delete it. Pick another --install-dir or remove it yourself." >&2
+    echo "error: install dir '$1' is not empty and doesn't look like a chonk install; refusing to install there. Pick another --install-dir or remove it yourself." >&2
     return 1
   fi
   return 0
@@ -151,12 +147,87 @@ shell_quote() {
   printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
 }
 
-rollback_install() {
-  rm -rf -- "${STAGE_DIR}" "${SHIM_TMP}"
-  if [ -d "${BACKUP_DIR}" ]; then
-    rm -rf -- "${INSTALL_DIR}"
-    mv "${BACKUP_DIR}" "${INSTALL_DIR}" || true
+check_shim() {
+  if [ -L "${SHIM_PATH}" ]; then
+    target="$(realpath -m -- "${SHIM_PATH}")" || target=""
+    case "${target}" in
+      "${INSTALL_DIR}"/*) return 0 ;;
+    esac
+  elif [ ! -e "${SHIM_PATH}" ]; then
+    return 0
+  elif [ -f "${SHIM_PATH}" ] && grep -Eq '^(CHONK_HOME=|exec .*/chonk_launch\.py" --bin-dir )' "${SHIM_PATH}"; then
+    return 0
   fi
+  fail "refusing to overwrite unrelated '${SHIM_PATH}'. Remove it or choose another --bin-dir."
+}
+
+cleanup_install() {
+  rm -rf -- "${TMP_DIR}"
+  if [ -n "${SHIM_DIR}" ]; then rm -rf -- "${SHIM_DIR}"; fi
+  if [ -n "${WORK_DIR}" ]; then
+    rm -rf -- "${WORK_DIR}/stage"
+    rmdir -- "${WORK_DIR}" || echo "Previous files retained in ${WORK_DIR}/backup" >&2
+  fi
+}
+
+promote_bundle() {
+  "${PY_BIN}" -I - "${WORK_DIR}" "${INSTALL_DIR}" "${SHIM_TMP}" "${SHIM_PATH}" <<'PY'
+import os
+from pathlib import Path
+import shutil
+import sys
+
+work, root, shim_tmp, shim = map(Path, sys.argv[1:])
+stage = work / "stage"
+backup = work / "backup"
+
+
+def shim_identity():
+    try:
+        info = shim.lstat()
+    except FileNotFoundError:
+        return None
+    return info.st_dev, info.st_ino, info.st_ctime_ns
+
+
+previous_shim = shim_identity()
+backup.mkdir()
+changes = []
+try:
+    for source in [stage, *sorted(stage.rglob("*"))]:
+        target = root / source.relative_to(stage)
+        if source.name.lower().endswith(".gguf"):
+            sys.exit(f"Refusing to install a model from the bundle: {source.name}")
+        if not source.is_symlink() and source.is_dir():
+            if target.is_symlink():
+                sys.exit(f"Refusing to update a linked directory: {target}")
+            if not target.is_dir():
+                target.mkdir()
+                changes.append((target, None))
+            continue
+        saved = backup / source.relative_to(stage)
+        if target.is_symlink() or target.is_file():
+            saved.parent.mkdir(parents=True, exist_ok=True)
+            os.link(target, saved, follow_symlinks=False)
+        elif target.exists():
+            sys.exit(f"Refusing to replace a non-file: {target}")
+        source.replace(target)
+        changes.append((target, saved))
+    if shim_identity() != previous_shim:
+        sys.exit(f"Refusing to overwrite {shim}: it changed during installation. Choose another --bin-dir.")
+    shim_tmp.replace(shim)
+except BaseException:
+    for target, saved in reversed(changes):
+        if saved is None:
+            target.rmdir()
+        elif saved.is_symlink() or saved.exists():
+            saved.replace(target)
+        else:
+            target.unlink()
+    shutil.rmtree(backup)
+    raise
+shutil.rmtree(backup)
+PY
 }
 
 # Runs from the last line, so a download of this script that stops halfway does nothing.
@@ -233,10 +304,12 @@ main() {
   fi
 
   # The shim must also work from other folders.
-  case "${INSTALL_DIR}" in /*) ;; *) INSTALL_DIR="$(pwd)/${INSTALL_DIR}" ;; esac
-
+  INSTALL_DIR="$(realpath -m -- "${INSTALL_DIR}")"
+  check_shim
+  WORK_DIR=""
+  SHIM_DIR=""
   TMP_DIR="$(mktemp -d)"
-  trap 'rm -rf -- "${TMP_DIR}"' EXIT
+  trap cleanup_install EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
 
@@ -283,15 +356,17 @@ main() {
   # Re-check right before atomic staged upgrade: the download can take a while.
   check_install_dir "${INSTALL_DIR}" || exit 2
   mkdir -p "$(dirname -- "${INSTALL_DIR}")" "${BIN_LINK_DIR}"
-  STAGE_DIR="${INSTALL_DIR}.stage.$$"
-  BACKUP_DIR="${INSTALL_DIR}.bak.$$"
-  SHIM_TMP="${SHIM_PATH}.tmp.$$"
-  rm -rf -- "${STAGE_DIR}" "${BACKUP_DIR}" "${SHIM_TMP}"
+  WORK_DIR="$(mktemp -d -- "${INSTALL_DIR}.install.XXXXXXXX")"
+  SHIM_DIR="$(mktemp -d -- "${BIN_LINK_DIR}/.chonk.XXXXXXXX")"
+  STAGE_DIR="${WORK_DIR}/stage"
+  SHIM_TMP="${SHIM_DIR}/chonk"
 
   cp -a "${BUNDLE_ROOT}" "${STAGE_DIR}"
+  if [ -L "${STAGE_DIR}/${INSTALL_MARKER}" ]; then
+    fail "refusing a linked bundle marker"
+  fi
   printf 'chonk.cpp %s %s\n' "${VERSION}" "${BACKEND}" > "${STAGE_DIR}/${INSTALL_MARKER}"
   if [ ! -x "${STAGE_DIR}/bin/llama-server" ] || [ ! -f "${STAGE_DIR}/chonk_launch.py" ]; then
-    rm -rf -- "${STAGE_DIR}"
     fail "staged bundle verification failed"
   fi
 
@@ -304,14 +379,8 @@ exec $(shell_quote "${PY_BIN}") -B "\${INSTALL_DIR}/chonk_launch.py" --bin-dir "
 EOF
   chmod +x "${SHIM_TMP}"
 
-  if [ -e "${INSTALL_DIR}" ]; then
-    mv "${INSTALL_DIR}" "${BACKUP_DIR}" || { rm -rf -- "${STAGE_DIR}" "${SHIM_TMP}"; exit 1; }
-  fi
-  if ! mv "${STAGE_DIR}" "${INSTALL_DIR}" || ! mv -f "${SHIM_TMP}" "${SHIM_PATH}"; then
-    rollback_install
-    fail "install promotion failed; previous installation restored"
-  fi
-  rm -rf -- "${BACKUP_DIR}"
+  check_shim
+  promote_bundle
 
   echo ""
   echo "Installed chonk.cpp (${BACKEND}, GPU: ${GPU_NAME}, ${GPU_VRAM_GIB} GiB) to ${INSTALL_DIR}"

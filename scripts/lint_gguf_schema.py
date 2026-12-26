@@ -121,17 +121,19 @@ _ROUTER_RE = re.compile(
 _INDEXER_RE = re.compile(r"(?:^|\.)indexer(?:\.|_compressor_)")
 _BLK_INDEXER_RE = re.compile(r"^(blk\.\d+)\.indexer(?:\.|_compressor_)")
 _BLK_SMALL_GATE_RE = re.compile(r"blk\.\d+\.(?:ssm_beta|attn_gate)\.weight")
-_BAILING3_CSA_REQUIRED = (
-    "indexer.attn_q_b.weight",
-    "indexer.attn_k.weight",
-    "indexer.k_norm.weight",
-    "indexer.k_norm.bias",
-    "indexer.proj.weight",
-    "indexer_compressor_gate.weight",
-    "indexer_compressor_ape.weight",
-    "attn_k_b.weight",
-    "attn_v_b.weight",
-)
+_DFLASH_SMALL_GATE_RE = re.compile(r"^(?:blk\.\d+\.attn_gate\.weight|conf_proj\.(?:weight|bias))$")
+_BAILING3_CSA_REQUIRED_RANKS: dict[str, int] = {
+    "indexer.attn_q_b.weight": 2,
+    "indexer.attn_k.weight": 2,
+    "indexer.k_norm.weight": 1,
+    "indexer.k_norm.bias": 1,
+    "indexer.proj.weight": 2,
+    "indexer_compressor_gate.weight": 2,
+    "indexer_compressor_ape.weight": 2,
+    "attn_k_b.weight": 3,
+    "attn_v_b.weight": 3,
+}
+_BAILING3_CSA_REQUIRED = tuple(_BAILING3_CSA_REQUIRED_RANKS)
 
 
 @dataclass(frozen=True)
@@ -169,17 +171,23 @@ class LintReport:
     non_f32_indexers: tuple[str, ...]
     non_f32_small_gates: tuple[str, ...]
     incomplete_bailing3_csa_layers: tuple[str, ...]
+    conflicting_archs: tuple[str, ...] = ()
+    duplicate_tensors: tuple[str, ...] = ()
+    invalid_bailing3_csa_dims: tuple[str, ...] = ()
 
     @property
     def ok(self) -> bool:
         return not (
-            self.missing_exp_probs_b_bias
+            self.conflicting_archs
+            or self.duplicate_tensors
+            or self.missing_exp_probs_b_bias
             or self.bare_exp_probs_b
             or self.non_f32_norms
             or self.non_f32_routers
             or self.non_f32_indexers
             or self.non_f32_small_gates
             or self.incomplete_bailing3_csa_layers
+            or self.invalid_bailing3_csa_dims
         )
 
     def to_dict(self) -> dict[str, object]:
@@ -188,6 +196,8 @@ class LintReport:
             "arch": self.arch,
             "files": list(self.files),
             "total_tensors": self.total_tensors,
+            "conflicting_archs": list(self.conflicting_archs),
+            "duplicate_tensors": list(self.duplicate_tensors),
             "missing_exp_probs_b_bias": list(self.missing_exp_probs_b_bias),
             "bare_exp_probs_b": list(self.bare_exp_probs_b),
             "non_f32_norms": list(self.non_f32_norms),
@@ -195,6 +205,7 @@ class LintReport:
             "non_f32_indexers": list(self.non_f32_indexers),
             "non_f32_small_gates": list(self.non_f32_small_gates),
             "incomplete_bailing3_csa_layers": list(self.incomplete_bailing3_csa_layers),
+            "invalid_bailing3_csa_dims": list(self.invalid_bailing3_csa_dims),
         }
 
 
@@ -315,14 +326,31 @@ def lint_gguf_paths(paths: list[Path], *, require_bias: bool | None = None) -> L
 
     headers = [read_gguf_header(p) for p in paths]
     arch: str | None = None
+    arch_sources: dict[str, list[str]] = {}
     all_tensors: list[TensorInfo] = []
     meta: dict[str, object] = {}
     for hdr in headers:
-        if arch is None and hdr.arch:
-            arch = hdr.arch
+        if hdr.arch:
+            if arch is None:
+                arch = hdr.arch
+            arch_sources.setdefault(hdr.arch, []).append(Path(hdr.path).name)
         all_tensors.extend(hdr.tensors)
         for k, v in hdr.metadata:
             meta[k] = v
+    conflicting_archs = (
+        tuple(f"{a} ({', '.join(srcs)})" for a, srcs in sorted(arch_sources.items()))
+        if len(arch_sources) > 1
+        else ()
+    )
+
+    tensors_by_name: dict[str, list[TensorInfo]] = {}
+    for t in all_tensors:
+        tensors_by_name.setdefault(t.name, []).append(t)
+    duplicate_tensors = tuple(
+        f"{name} ({len(items)}x: {', '.join(item.source for item in items)})"
+        for name, items in sorted(tensors_by_name.items())
+        if len(items) > 1
+    )
 
     norm_arch = arch.replace("-", "_") if arch else ""
     bare_exp_probs_b: list[str] = []
@@ -356,6 +384,9 @@ def lint_gguf_paths(paths: list[Path], *, require_bias: bool | None = None) -> L
             if cat == "indexer" and (match := _BLK_INDEXER_RE.match(t.name)):
                 csa_layers.add(match.group(1))
             elif _BLK_SMALL_GATE_RE.fullmatch(t.name):
+                cat = "small_gate"
+        elif norm_arch == "dflash":
+            if _DFLASH_SMALL_GATE_RE.fullmatch(t.name):
                 cat = "small_gate"
         if cat is not None and t.type_id != GGML_TYPE_F32:
             entry = f"{t.name}={t.type_name} (expected F32)"
@@ -399,13 +430,20 @@ def lint_gguf_paths(paths: list[Path], *, require_bias: bool | None = None) -> L
                 incomplete_bailing3_csa_layers.append(
                     f"{arch}.attention.indexer.key_length={idx_key_len} declares CSA but no CSA layers were found"
                 )
+    invalid_bailing3_csa_dims: list[str] = []
     if csa_layers:
-        names = {t.name for t in all_tensors}
+        names = set(tensors_by_name)
         for layer in sorted(csa_layers, key=lambda x: int(x.split(".")[1])):
             required = {f"{layer}.{suffix}" for suffix in _BAILING3_CSA_REQUIRED}
             missing = sorted(required - names)
             if missing:
                 incomplete_bailing3_csa_layers.append(f"{layer} missing {', '.join(missing)}")
+            for suffix, expected_rank in _BAILING3_CSA_REQUIRED_RANKS.items():
+                for t in tensors_by_name.get(f"{layer}.{suffix}", ()):
+                    if len(t.dims) != expected_rank or any(d <= 1 for d in t.dims):
+                        invalid_bailing3_csa_dims.append(
+                            f"{t.name}={t.dims} (expected {expected_rank}D with all dims > 1)"
+                        )
 
     check_bias = require_bias if require_bias is not None else (norm_arch in BIAS_ROUTED_ARCHS or any_exp_probs_b)
     missing_bias: list[str] = []
@@ -424,6 +462,9 @@ def lint_gguf_paths(paths: list[Path], *, require_bias: bool | None = None) -> L
         non_f32_indexers=tuple(sorted(non_f32_indexers)),
         non_f32_small_gates=tuple(sorted(non_f32_small_gates)),
         incomplete_bailing3_csa_layers=tuple(incomplete_bailing3_csa_layers),
+        conflicting_archs=conflicting_archs,
+        duplicate_tensors=duplicate_tensors,
+        invalid_bailing3_csa_dims=tuple(sorted(invalid_bailing3_csa_dims)),
     )
 
 
@@ -455,15 +496,20 @@ def main(argv: list[str] | None = None) -> int:
         status = "PASS" if report.ok else "FAIL"
         print(
             f"{status}: arch={report.arch or 'unknown'} tensors={report.total_tensors} "
+            f"conflicting_archs={len(report.conflicting_archs)} "
+            f"duplicate_tensors={len(report.duplicate_tensors)} "
             f"missing_bias={len(report.missing_exp_probs_b_bias)} "
             f"bare_bias={len(report.bare_exp_probs_b)} "
             f"non_f32_norms={len(report.non_f32_norms)} "
             f"non_f32_routers={len(report.non_f32_routers)} "
             f"non_f32_indexers={len(report.non_f32_indexers)} "
             f"non_f32_small_gates={len(report.non_f32_small_gates)} "
-            f"incomplete_bailing3_csa_layers={len(report.incomplete_bailing3_csa_layers)}"
+            f"incomplete_bailing3_csa_layers={len(report.incomplete_bailing3_csa_layers)} "
+            f"invalid_bailing3_csa_dims={len(report.invalid_bailing3_csa_dims)}"
         )
         for label, items in (
+            ("conflicting architectures", report.conflicting_archs),
+            ("duplicate tensors", report.duplicate_tensors),
             ("missing exp_probs_b.bias", report.missing_exp_probs_b_bias),
             ("bare exp_probs_b", report.bare_exp_probs_b),
             ("non-F32 norms", report.non_f32_norms),
@@ -471,6 +517,7 @@ def main(argv: list[str] | None = None) -> int:
             ("non-F32 indexers", report.non_f32_indexers),
             ("non-F32 small gates", report.non_f32_small_gates),
             ("incomplete bailingmoe3 CSA layers", report.incomplete_bailing3_csa_layers),
+            ("invalid bailingmoe3 CSA dims", report.invalid_bailing3_csa_dims),
         ):
             if items:
                 preview = ", ".join(items[:8])
