@@ -101,7 +101,7 @@ def digest(value, size=64):
     return value.lower()
 
 
-def env_sha256(arm, factors):
+def env_sha256(arm, treatment):
     env = arm["env"]
     for key in ("gpu_uuid", "kv", "clocks"):
         if not arm[key]:
@@ -121,8 +121,8 @@ def env_sha256(arm, factors):
     number(arm["temp"])
     if "speculative" in arm or arm["draft_sha256"] == "none":
         flag(arm, "speculative")
-    locked = {k: v for k, v in arm.items() if k not in factors or k in LOCKED}
-    locked["env"] = {k: v for k, v in env.items() if k not in factors or k in LOCKED}
+    locked = arm.copy()
+    locked["env"] = {k: v for k, v in env.items() if k != treatment}
     data = json.dumps(locked, sort_keys=True, separators=(",", ":"), allow_nan=False)
     return hashlib.sha256(data.encode("ascii")).hexdigest()
 
@@ -138,7 +138,7 @@ def token_hash(cell, mode):
     return digest(cell["sha16"], 16)
 
 
-def audit_cell(cell, bandwidth, latency, errors):
+def audit_cell(cell, bandwidth, latency, floor, errors):
     if latency:
         value = seconds = number(cell["t_meas"], positive=True)
     else:
@@ -175,18 +175,19 @@ def audit_cell(cell, bandwidth, latency, errors):
     difference = count(cell, "committed_output") - emitted
     if not emitted or (difference and not (abs(difference) == 1 and cell.get("documented_eos") is True)):
         errors.add("TOKEN_COUNT_MISMATCH")
-    remaining = cell["min_host_remain_bytes"]
-    if type(remaining) is not int:
-        raise ValueError("min_host_remain_bytes")
-    available = count(cell, "min_host_avail_bytes")
-    floor = count(cell, "os_floor_bytes")
-    if count(cell, "cycle_pin_broken") or available < floor or remaining < 0:
+    slack = [count(cell, "min_host_avail_bytes") - floor]
+    for key in ("min_host_remain_bytes", "min_axis_slack_bytes"):
+        value_bytes = cell[key]
+        if type(value_bytes) is not int or not -(1 << 63) <= value_bytes < (1 << 63):
+            raise ValueError(key)
+        slack.append(value_bytes)
+    if count(cell, "cycle_pin_broken") or count(cell, "os_floor_bytes") != floor or min(slack) < 0:
         errors.add("HOST_FLOOR_BREACH")
     cost = traffic[1] + bandwidth[1] / bandwidth[2] * traffic[2]
     return value, number(cost)
 
 
-def audit_bucket(blocks, name, mode, bandwidth, speculative, approved_kld_limit, errors):
+def audit_bucket(blocks, name, mode, bandwidth, floor, speculative, approved_kld_limit, errors):
     orders = [block["order"] for block in blocks]
     if any(o not in ("AB", "BA") for o in orders) or abs(orders.count("AB") - orders.count("BA")) > 1:
         errors.add("UNBALANCED_ORDER")
@@ -199,8 +200,8 @@ def audit_bucket(blocks, name, mode, bandwidth, speculative, approved_kld_limit,
     excess = False
     for block in blocks:
         a, b = block["A"], block["B"]
-        x, cost_a = audit_cell(a, bandwidth, latency, errors)
-        y, cost_b = audit_cell(b, bandwidth, latency, errors)
+        x, cost_a = audit_cell(a, bandwidth, latency, floor, errors)
+        y, cost_b = audit_cell(b, bandwidth, latency, floor, errors)
         data["A"].append(x)
         data["B"].append(y)
         ratios.append(number(x / y if latency else y / x, positive=True))
@@ -245,14 +246,19 @@ def evaluate_run(receipt, mode=None, *, approved_kld_limit=None):
         result["mode"] = mode
         if approved_kld_limit is not None:
             number(approved_kld_limit)
-        factors = receipt["factor_keys"]
-        if not isinstance(factors, list) or not all(isinstance(k, str) and k for k in factors):
-            raise ValueError("factor_keys")
+        treatment = receipt["flag"]
+        if not isinstance(treatment, str) or not treatment.strip() or treatment in LOCKED:
+            raise ValueError("flag")
         arms = receipt["arms"]
-        hashes = {k: env_sha256(arms[k], factors) for k in "AB"}
+        if receipt["factor_keys"] != [treatment] or [arms[k]["env"][treatment] for k in "AB"] != ["0", "1"]:
+            errors.add("HARNESS_ENV_MISMATCH")
+        hashes = {k: env_sha256(arms[k], treatment) for k in "AB"}
         result["env_sha256"] = hashes
         if hashes["A"] != hashes["B"]:
             errors.add("HARNESS_ENV_MISMATCH")
+        floor = count(receipt["runner"], "os_floor_bytes")
+        if not floor:
+            raise ValueError("os_floor_bytes")
         bandwidth = [number(receipt["runner"][f"bw_{key}_bps"], True) for key in CHANNELS]
         speculative = any(arms[k]["draft_sha256"] != "none" or arms[k]["speculative"] for k in "AB")
         for where in BUCKETS:
@@ -261,7 +267,7 @@ def evaluate_run(receipt, mode=None, *, approved_kld_limit=None):
                 errors.add("BENCH_HIGH_JITTER")
                 raise KeyError("five paired blocks")
             issues = set()
-            stats, excess = audit_bucket(blocks, where, mode, bandwidth,
+            stats, excess = audit_bucket(blocks, where, mode, bandwidth, floor,
                                          speculative, approved_kld_limit, issues)
             result["buckets"][where] = stats
             if excess and result["buckets"]["cold_novel"]["L"] < 1.05:
@@ -279,7 +285,9 @@ def evaluate_run(receipt, mode=None, *, approved_kld_limit=None):
 def main():
     parser = argparse.ArgumentParser(
         description="Audit paired benchmark receipts. See tests/test_aba_harness.py for a complete input.",
-        epilog="Supply factor_keys, arms A/B, runner bandwidths in B/s and four buckets of paired blocks. "
+        epilog="Supply flag, factor_keys=[flag], arms A/B with env[flag] set to strings 0/1, runner "
+               "bandwidths in B/s and a positive os_floor_bytes matching every cell. Include signed "
+               "min_axis_slack_bytes in every cell across four buckets of paired blocks. "
                "Each block has order AB or BA and cells A and B. Use tps for throughput or set metric "
                "to latency and supply t_meas in seconds per token. Traffic is bytes per emitted token.",
     )

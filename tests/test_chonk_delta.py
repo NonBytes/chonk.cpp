@@ -105,7 +105,7 @@ def test_live_patch_matches_chonk_delta_manifest():
             "b31f5adeed7b4f3750b9edfd595be20334493636569399fb40f829c7aa7cbebf": "08",
             "6484a23e999fd098ef80f137571ff0f29d9e978b723ca947c6a338eb84723be9": "09",
         }.get(digest, "10")
-        if slot in ("09", "10"):
+        if slot in ("08", "09", "10"):
             check_slot_defaults(PATCH.read_bytes().decode(), slot, ROOT / "chonk_launch.py")
         args = [slot, "--launcher", ROOT / "chonk_launch.py"]
     result = invoke("--patch", PATCH, "--workflow", WORKFLOW, "--slot", *args)
@@ -120,6 +120,31 @@ def test_slot_05_preserves_every_upstream_edit():
         base_repo = Path(llama_src) if llama_src else (ROOT / "llama_src")
         if not llama_src and not (base_repo / ".git").exists():
             pytest.skip("Set CHONK_LLAMA_SRC to verify per-slot upstream line budgets against pinned base")
+        slot10_patch = delta.git("show", "0063e30457e177482e2247b82f51ec34b6c47960:patches/chonk-v2.4.patch",
+                                 cwd=ROOT)
+        prior10 = delta.parse_patch(slot10_patch)
+        hardening_stats = delta.patch_stats(prior10, files, M["upstream_allowlist"],
+                                            base_repo=base_repo, base_commit=M["base_commit"])
+        if hardening_stats:
+            delta.check_budget(hardening_stats, {
+                "slot": "10-hardening",
+                "max_upstream_files": 4,
+                "max_upstream_add": 68,
+                "max_upstream_del": 16,
+                "allowed_upstream_paths": [
+                    "conversion/bailingmoe3.py",
+                    "src/llama-context.cpp",
+                    "src/llama-moe-cache.h",
+                    "src/llama-moe-cache.cpp",
+                ],
+                "upstream_file_budgets": {
+                    "conversion/bailingmoe3.py": {"add": 0, "del": 2},
+                    "src/llama-context.cpp": {"add": 2, "del": 2},
+                    "src/llama-moe-cache.h": {"add": 1, "del": 1},
+                    "src/llama-moe-cache.cpp": {"add": 65, "del": 11},
+                },
+            })
+            files = prior10
         for index, parent in ((5, "2607b59ca673b99f406330be540ad5427eec002b"),
                               (4, "894bf0d183b8691fccec5ef28e532fb298414a0b"),
                               (3, "de4c9e76b825caeae57fcafca5b624a4b3f5a5d7")):
@@ -251,17 +276,19 @@ def check_slot_export(tmp_path, index, changes, error):
         assert error in result.stderr
     else:
         assert f"PASS slot {slot['slot']}: 99 upstream, {slot['running_added_count']} added" in result.stdout
-        if slot["slot"] in ("09", "10"):
+        if slot["slot"] in ("08", "09", "10"):
             check_slot_defaults(after, slot["slot"])
 
 
 def check_slot_defaults(patch, slot, launcher=None):
-    flags = [flag for item in M["slots"] if "09" <= item["slot"] <= slot for flag in item["flags"]]
+    flags = [flag for item in M["slots"] if "08" <= item["slot"] <= slot for flag in item["flags"]]
     defaults = M["dead_end_defaults_off"] + flags
     delta.environment(delta.parse_patch(patch), dict(M, dead_end_defaults_off=defaults), launcher)
 
 
-@pytest.mark.parametrize("index,flag", [(4, "CHONK_TIER_ENGINE"), (5, "CHONK_PREFILL_TIER")])
+@pytest.mark.parametrize("index,flag", [
+    (3, "CHONK_HOST_RESERVATIONS"), (4, "CHONK_TIER_ENGINE"), (5, "CHONK_PREFILL_TIER"),
+])
 @pytest.mark.parametrize("source", ["registry", "engine", "launcher"])
 def test_slot_default_on(tmp_path, index, flag, source):
     patch = slot_patch(index)

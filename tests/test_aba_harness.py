@@ -28,7 +28,7 @@ def cell(ratio, index):
                 unknown_phase_events=0, lookups=30, hits=20, vram_miss_h2d_host=4,
                 vram_miss_h2d_carry=3, vram_miss_nvme=2, cpu_misses=1,
                 min_host_avail_bytes=10 << 30, min_host_remain_bytes=6 << 30,
-                os_floor_bytes=4 << 30, cycle_pin_broken=0)
+                os_floor_bytes=4 << 30, min_axis_slack_bytes=2 << 30, cycle_pin_broken=0)
 
 
 def receipt(gains=None, n=5):
@@ -37,8 +37,8 @@ def receipt(gains=None, n=5):
         ratio = (gains or {}).get(name, 1)
         buckets[name] = [dict(order=order, A=cell(1, i), B=cell(ratio, i))
                          for i, order in enumerate(harness.paired_orders(n))]
-    return dict(arms={k: arm(k) for k in "AB"}, factor_keys=["CHONK_TEST"], buckets=buckets,
-                runner=dict(bw_vram_bps=1_000_000_000_000, bw_h2d_bps=20_000_000_000,
+    return dict(arms={"A": arm("0"), "B": arm("1")}, flag="CHONK_TEST", factor_keys=["CHONK_TEST"], buckets=buckets,
+                runner=dict(os_floor_bytes=4 << 30, bw_vram_bps=1_000_000_000_000, bw_h2d_bps=20_000_000_000,
                             bw_nvme_bps=5_000_000_000))
 
 
@@ -109,10 +109,62 @@ def test_order_and_canonical_factors():
     assert result["env_sha256"]["A"] == result["env_sha256"]["B"]
     b["env"]["OTHER"] = "changed"
     reject(run, "HARNESS_ENV_MISMATCH")
-    run["factor_keys"].append("OTHER")
+    b["env"]["OTHER"] = "same"
     for block in run["buckets"]["warm_novel"]:
         block["order"] = "AB"
     reject(run, "UNBALANCED_ORDER")
+
+
+@pytest.mark.parametrize("keys", [[], ["OTHER"], ["CHONK_TEST", "OTHER"], ["CHONK_TEST"] * 2, "CHONK_TEST"])
+def test_exact_factor_keys(keys):
+    run = receipt()
+    run["factor_keys"] = keys
+    reject(run, "HARNESS_ENV_MISMATCH")
+
+
+def test_factor_must_match_declared_flag():
+    run = receipt()
+    run["flag"] = "OTHER"
+    reject(run, "HARNESS_ENV_MISMATCH")
+
+
+@pytest.mark.parametrize("a,b", [("0", "0"), ("1", "1"), ("1", "0"), ("0", "2"), ("off", "on"), (0, 1)])
+def test_strict_treatment_levels(a, b):
+    run = receipt()
+    run["arms"]["A"]["env"]["CHONK_TEST"] = a
+    run["arms"]["B"]["env"]["CHONK_TEST"] = b
+    reject(run, "HARNESS_ENV_MISMATCH")
+
+
+@pytest.mark.parametrize("floor", [0, -1])
+def test_positive_configured_floor(floor):
+    run = receipt()
+    run["runner"]["os_floor_bytes"] = floor
+    for blocks in run["buckets"].values():
+        for block in blocks:
+            for arm_name in "AB":
+                block[arm_name]["os_floor_bytes"] = floor
+    assert harness.evaluate_run(run)["verdict"] != "PASS"
+
+
+def test_cell_cannot_lower_configured_floor():
+    run = receipt()
+    candidate(run).update(os_floor_bytes=1, min_host_avail_bytes=2)
+    reject(run, "HOST_FLOOR_BREACH")
+
+
+@pytest.mark.parametrize("key", ["min_host_remain_bytes", "min_axis_slack_bytes"])
+def test_signed_slack(key):
+    run = receipt()
+    run["buckets"]["pp32k"][-1]["A"][key] = -1
+    reject(run, "HOST_FLOOR_BREACH")
+
+
+@pytest.mark.parametrize("slack", [True, 0.0, "0", (1 << 64) - 1])
+def test_invalid_axis_slack(slack):
+    run = receipt()
+    candidate(run)["min_axis_slack_bytes"] = slack
+    assert harness.evaluate_run(run)["verdict"] != "PASS"
 
 
 @pytest.mark.parametrize("name,value", [
@@ -167,7 +219,7 @@ def test_timing_cannot_override_throughput_and_roof():
 def test_zero_headroom_at_host_floor():
     run = receipt()
     b = candidate(run)
-    b.update(min_host_avail_bytes=b["os_floor_bytes"], min_host_remain_bytes=0)
+    b.update(min_host_avail_bytes=b["os_floor_bytes"], min_host_remain_bytes=0, min_axis_slack_bytes=0)
     assert harness.evaluate_run(run)["verdict"] == "PASS"
 
 
@@ -272,6 +324,8 @@ def test_invalid_rates(bad):
 
 
 @pytest.mark.parametrize("path", [
+    ("factor_keys",), ("flag",), ("arms", "B", "env", "CHONK_TEST"), ("runner", "os_floor_bytes"),
+    ("buckets", "cold_novel", 1, "B", "min_axis_slack_bytes"),
     ("buckets", "pp32k"), ("buckets", "warm_novel", 2), ("buckets", "iterative_edit", 0, "A"),
     ("arms", "B", "env", "CHONK_PIN_BUDGET_GIB"), ("runner", "bw_h2d_bps"),
     ("buckets", "cold_novel", 1, "B", "sha256"), ("buckets", "cold_novel", 1, "A", "vram_bytes"),

@@ -605,3 +605,29 @@ def test_release_workflow_resolve_config_provides_the_pinned_repo() -> None:
     assert ("${LLAMA_CPP_BASE_SHA}" in fetch["run"]) or (PINNED_BASE_COMMIT in fetch["run"])
     test_step = next(s for s in steps if s.get("name") == "Run CPU-only test suite")
     assert test_step["env"]["CHONK_LLAMA_SRC"] == "${{ github.workspace }}/llama_src"
+
+
+def test_bailingmoe3_dspark_preserves_expert_groups(patch_text: str) -> None:
+    match = re.search(
+        r"^diff --git a/conversion/bailingmoe3\.py b/conversion/bailingmoe3\.py\n(.*?)(?=^diff --git |\Z)",
+        patch_text,
+        flags=re.MULTILINE | re.DOTALL,
+    )
+    assert match, "Missing conversion/bailingmoe3.py in patch"
+    body = "\n".join(
+        line[1:]
+        for line in match.group(1).splitlines()
+        if line.startswith("+") and not line.startswith("+++")
+    )
+    init_match = re.search(
+        r"class BailingMoeV3DSparkModel\b.*?def __init__\(.*?\n(.*?)\n    def ",
+        body,
+        flags=re.DOTALL,
+    )
+    assert init_match, "Missing BailingMoeV3DSparkModel.__init__ in conversion/bailingmoe3.py"
+    init_body = init_match.group(1)
+    assert 'merged.pop("text_config", None)' in init_body
+    assert '"n_group"' not in init_body
+    assert '"topk_group"' not in init_body
+    assert "w.add_expert_group_count(int(n_group))" in body
+    assert "w.add_expert_group_used_count(int(topk_group))" in body
