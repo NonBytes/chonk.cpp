@@ -81,15 +81,15 @@ def test_manifest_and_workflow():
     assert SLOT["slot"] == "05" and SLOT["running_added_count"] == 186
     assert SLOT["max_upstream_files"] == SLOT["max_upstream_add"] == SLOT["max_upstream_del"] == 0
     assert set(M["dead_end_policies"]) == {f"DE-{n:03}" for n in range(1, 23)}
-    assert len(set(M["required_ctests"])) == 47
-    assert len(set(M["build_targets"])) == 44
+    assert len(M["required_ctests"]) == len(set(M["required_ctests"])) == 48
+    assert len(M["build_targets"]) == len(set(M["build_targets"])) == 45
     assert M["slots"][1]["slot"] == "06" and M["slots"][1]["running_added_count"] == 188
     assert M["slots"][2]["slot"] == "07" and M["slots"][2]["running_added_count"] == 192
     for slot in M["slots"]:
         assert set(slot["new_ctests"]) <= set(M["required_ctests"]) & set(M["build_targets"])
     workflow = WORKFLOW.read_text(encoding="ascii")
     delta.workflow(workflow, M)
-    assert "--slot 09 --workflow" in workflow
+    assert "--slot 10 --workflow" in workflow
     assert "python3 scripts/check_chonk_delta.py --manifest scripts/chonk_delta.json" in workflow
 
 
@@ -103,9 +103,10 @@ def test_live_patch_matches_chonk_delta_manifest():
             "79df2ddc3368ec4095f87a00ffb4b8fdba330aa16f8bc82753e665e7804a6745": "06",
             "34846b53ab1272a7020d0e452b2431f20f33c80e78acd629eea57ba711fb0459": "07",
             "b31f5adeed7b4f3750b9edfd595be20334493636569399fb40f829c7aa7cbebf": "08",
-        }.get(digest, "09")
-        if slot == "09":
-            check_slot_09_defaults(PATCH.read_bytes().decode(), ROOT / "chonk_launch.py")
+            "6484a23e999fd098ef80f137571ff0f29d9e978b723ca947c6a338eb84723be9": "09",
+        }.get(digest, "10")
+        if slot in ("09", "10"):
+            check_slot_defaults(PATCH.read_bytes().decode(), slot, ROOT / "chonk_launch.py")
         args = [slot, "--launcher", ROOT / "chonk_launch.py"]
     result = invoke("--patch", PATCH, "--workflow", WORKFLOW, "--slot", *args)
     assert result.returncode == 0, result.stderr
@@ -119,7 +120,8 @@ def test_slot_05_preserves_every_upstream_edit():
         base_repo = Path(llama_src) if llama_src else (ROOT / "llama_src")
         if not llama_src and not (base_repo / ".git").exists():
             pytest.skip("Set CHONK_LLAMA_SRC to verify per-slot upstream line budgets against pinned base")
-        for index, parent in ((4, "894bf0d183b8691fccec5ef28e532fb298414a0b"),
+        for index, parent in ((5, "2607b59ca673b99f406330be540ad5427eec002b"),
+                              (4, "894bf0d183b8691fccec5ef28e532fb298414a0b"),
                               (3, "de4c9e76b825caeae57fcafca5b624a4b3f5a5d7")):
             current = M["slots"][index]
             if current["added_engine_files"][0] not in files:
@@ -162,7 +164,11 @@ def test_slot_08_manifest():
     ((1, 0), (1, 0), True, "disallowed ['src/llama-context.cpp']"),
 ])
 def test_slot_08_export(tmp_path, model, cache, third, error):
-    check_slot_export(tmp_path, 3, model, cache, third, error)
+    check_slot_export(tmp_path, 3, {
+        "src/llama-model.cpp": model,
+        "src/llama-moe-cache.cpp": cache,
+        "src/llama-context.cpp": (int(third), 0),
+    }, error)
 
 
 def test_slot_09_manifest():
@@ -186,7 +192,41 @@ def test_slot_09_manifest():
     ((1, 0), (1, 0), "disallowed ['src/llama-model.cpp']"),
 ])
 def test_slot_09_export(tmp_path, model, cache, error):
-    check_slot_export(tmp_path, 4, model, cache, False, error)
+    check_slot_export(tmp_path, 4, {"src/llama-model.cpp": model, "src/llama-moe-cache.cpp": cache}, error)
+
+
+def test_slot_10_manifest():
+    previous = MANIFEST.read_bytes().split(b'  "slots": [\n', 1)[1].split(b',\n    {\n      "slot": "10"', 1)[0]
+    assert hashlib.sha256(previous).hexdigest() == "8af85222d2b5e37ba9ac2587ca22c5d989bc5f137bac081218e279f5f9c7a5a3"
+    slot = M["slots"][5]
+    assert slot["slot"] == "10" and slot["milestone"] == "v3.0"
+    assert slot["running_added_count"] == 198
+    assert slot["added_engine_files"] == ["src/chonk/prefill-admission.h", "tests/chonk/test-chonk-prefill-tier.cpp"]
+    assert slot["new_ctests"] == ["test-chonk-prefill-tier"]
+    assert slot["flags"] == ["CHONK_PREFILL_TIER"] and slot["required_receipts"] == []
+    assert (slot["max_upstream_files"], slot["max_upstream_add"], slot["max_upstream_del"]) == (3, 106, 13)
+    budgets = {
+        "src/llama-context.cpp": {"add": 26, "del": 3},
+        "src/llama-moe-cache.h": {"add": 6, "del": 0},
+        "src/llama-moe-cache.cpp": {"add": 74, "del": 10},
+    }
+    assert slot["allowed_upstream_paths"] == list(budgets)
+    assert slot["upstream_file_budgets"] == budgets
+
+
+@pytest.mark.parametrize("changes,error", [
+    ({"src/llama-context.cpp": (26, 3), "src/llama-moe-cache.h": (6, 0), "src/llama-moe-cache.cpp": (74, 10)}, None),
+    ({"src/llama-context.cpp": (27, 0)}, "src/llama-context.cpp: +27/-0"),
+    ({"src/llama-moe-cache.h": (7, 0)}, "src/llama-moe-cache.h: +7/-0"),
+    ({"src/llama-moe-cache.cpp": (75, 0)}, "src/llama-moe-cache.cpp: +75/-0"),
+    ({"src/llama-context.cpp": (0, 4)}, "src/llama-context.cpp: +0/-4"),
+    ({"src/llama-moe-cache.h": (0, 1)}, "src/llama-moe-cache.h: +0/-1"),
+    ({"src/llama-moe-cache.cpp": (0, 11)}, "src/llama-moe-cache.cpp: +0/-11"),
+    ({"src/llama-context.cpp": (1, 0), "src/llama-moe-cache.h": (1, 0), "src/llama-moe-cache.cpp": (1, 0),
+      "src/llama-model.cpp": (1, 0)}, "4 files +4/-0, disallowed ['src/llama-model.cpp']"),
+])
+def test_slot_10_export(tmp_path, changes, error):
+    check_slot_export(tmp_path, 5, changes, error)
 
 
 def slot_patch(index):
@@ -195,11 +235,10 @@ def slot_patch(index):
     return candidate(*flags) + "".join(block(path) for slot in slots for path in slot["added_engine_files"])
 
 
-def check_slot_export(tmp_path, index, model, cache, third, error):
+def check_slot_export(tmp_path, index, changes, error):
     slot = M["slots"][index]
     before, after = slot_patch(index - 1), slot_patch(index)
-    for path, (added, deleted) in (("src/llama-model.cpp", model), ("src/llama-moe-cache.cpp", cache),
-                                   ("src/llama-context.cpp", (int(third), 0))):
+    for path, (added, deleted) in changes.items():
         original = block(path, added=False)
         before = before.replace(original, block(path, "after\n" + "old\n" * deleted, False))
         after = after.replace(original, block(path, "after\n" + "new\n" * added, False))
@@ -212,28 +251,31 @@ def check_slot_export(tmp_path, index, model, cache, third, error):
         assert error in result.stderr
     else:
         assert f"PASS slot {slot['slot']}: 99 upstream, {slot['running_added_count']} added" in result.stdout
-        if slot["slot"] == "09":
-            check_slot_09_defaults(after)
+        if slot["slot"] in ("09", "10"):
+            check_slot_defaults(after, slot["slot"])
 
 
-def check_slot_09_defaults(patch, launcher=None):
-    defaults = M["dead_end_defaults_off"] + M["slots"][4]["flags"]
+def check_slot_defaults(patch, slot, launcher=None):
+    flags = [flag for item in M["slots"] if "09" <= item["slot"] <= slot for flag in item["flags"]]
+    defaults = M["dead_end_defaults_off"] + flags
     delta.environment(delta.parse_patch(patch), dict(M, dead_end_defaults_off=defaults), launcher)
 
 
-@pytest.mark.parametrize("source,error", [
-    ("registry", "registry default must be off: CHONK_TIER_ENGINE"),
-    ("engine", "engine default must be off: CHONK_TIER_ENGINE"),
-])
-def test_slot_09_default_on(source, error):
-    patch = slot_patch(4)
+@pytest.mark.parametrize("index,flag", [(4, "CHONK_TIER_ENGINE"), (5, "CHONK_PREFILL_TIER")])
+@pytest.mark.parametrize("source", ["registry", "engine", "launcher"])
+def test_slot_default_on(tmp_path, index, flag, source):
+    patch = slot_patch(index)
+    launcher = None
     if source == "registry":
-        patch = patch.replace(entry("CHONK_TIER_ENGINE"), entry("CHONK_TIER_ENGINE", "1"))
-    else:
+        patch = patch.replace(entry(flag), entry(flag, "1"))
+    elif source == "engine":
         path = "src/llama-moe-cache.cpp"
-        patch = patch.replace(block(path, added=False), block(path, 'env_flag("CHONK_TIER_ENGINE", true)', False))
-    with pytest.raises(ValueError, match=error):
-        check_slot_09_defaults(patch)
+        patch = patch.replace(block(path, added=False), block(path, f'env_flag("{flag}", true)', False))
+    else:
+        launcher = tmp_path / "launcher.py"
+        launcher.write_text(f'env["{flag}"] = "1"', encoding="ascii")
+    with pytest.raises(ValueError, match=f"{source} default must be off: {flag}"):
+        check_slot_defaults(patch, M["slots"][index]["slot"], launcher)
 
 
 def test_clean_export(tmp_path):
