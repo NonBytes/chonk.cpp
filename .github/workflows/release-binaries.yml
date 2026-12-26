@@ -25,7 +25,7 @@ permissions:
 env:
   LLAMA_CPP_BASE_SHA: "5090ef2882aa8c665218b633b840ef48afd186c0"
   # Engine commit that patches/chonk-v2.4.patch was exported from.
-  CHONK_ENGINE_COMMIT: "a1c032fb001f42984527cfd2fde6472446166a9b"
+  CHONK_ENGINE_COMMIT: "c5f30c773157558f19dfad3346e06813c4063041"
   CUDA_VERSION: "12.8.0"
   CUDA_ARCHS: "75;80;86;89;120a-real"
   VULKAN_VERSION: "1.4.357.0"
@@ -168,7 +168,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends ninja-build ccache patchelf binutils
+          sudo apt-get install -y --no-install-recommends ninja-build ccache patchelf binutils liburing-dev
 
       - name: Install CUDA 12.8 Toolkit (Linux)
         if: matrix.target == 'linux-x64-cuda'

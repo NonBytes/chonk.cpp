@@ -111,7 +111,7 @@ def test_patch_touches_expected_files_once(patch_text: str) -> None:
     }
     assert expected <= set(files), f"Missing from the patch: {sorted(expected - set(files))}"
     new = patch_text.count("\nnew file mode ")
-    assert (len(files) - new, new) == (99, 206), "Update the file counts in README.md and docs/BENCHMARKS.md too"
+    assert (len(files) - new, new) == (99, 209), "Update the file counts in README.md and docs/BENCHMARKS.md too"
 
 
 # --- features that must stay in the engine --------------------------------------------
@@ -319,6 +319,13 @@ FEATURES: dict[str, tuple[str, ...]] = {
         "run_direct",
         "submit_async",
         "CHONK_NVME_SHADOW_PREFETCH",
+    ),
+    "pr18-slot15-linux-iouring": (
+        "CHONK_NVME_READ_FIXED",
+        "CHONK_LINUX_URING",
+        "nvme-reader.h",
+        "nvme-linux.cpp",
+        "test-chonk-linux-reader",
     ),
     "pr17-slot14-mmvq-csa": (
         "CHONK_MMVQ_STRIP",

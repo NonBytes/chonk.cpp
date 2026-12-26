@@ -85,15 +85,15 @@ def test_manifest_and_workflow():
     assert SLOT["slot"] == "05" and SLOT["running_added_count"] == 186
     assert SLOT["max_upstream_files"] == SLOT["max_upstream_add"] == SLOT["max_upstream_del"] == 0
     assert set(M["dead_end_policies"]) == {f"DE-{n:03}" for n in range(1, 23)}
-    assert len(M["required_ctests"]) == len(set(M["required_ctests"])) == 51
-    assert len(M["build_targets"]) == len(set(M["build_targets"])) == 48
+    assert len(M["required_ctests"]) == len(set(M["required_ctests"])) == 57
+    assert len(M["build_targets"]) == len(set(M["build_targets"])) == 49
     assert M["slots"][1]["slot"] == "06" and M["slots"][1]["running_added_count"] == 188
     assert M["slots"][2]["slot"] == "07" and M["slots"][2]["running_added_count"] == 192
     for slot in M["slots"]:
         assert set(slot["new_ctests"]) <= set(M["required_ctests"]) & set(M["build_targets"])
     workflow = WORKFLOW.read_text(encoding="ascii")
     delta.workflow(workflow, M)
-    assert "--slot 14 --workflow" in workflow
+    assert "--slot 15 --workflow" in workflow
     assert "python3 scripts/check_chonk_delta.py --manifest scripts/chonk_delta.json" in workflow
 
 
@@ -112,7 +112,8 @@ def test_live_patch_matches_chonk_delta_manifest():
             "eef01eaed760679a3fcc46037bfbcd5ddae9c6662c8366cc845ec0f1c9b09197": "11",
             "1e07bdbb6491d81c4025ab28e595223fab0feb5c2bce49b4716640c443449fb3": "12",
             "bc75b41c270198f35bd6a38b57bdde63519b01cccd42bdea464a8e076d335487": "13",
-        }.get(digest, "14")
+            "f5aa10f32d41a1c7d3627d5b75ff6bdb91898a631a5dcf48b71b310581eacada": "14",
+        }.get(digest, "15")
         if slot >= "08":
             check_slot_defaults(PATCH.read_bytes().decode(), slot, ROOT / "chonk_launch.py")
         args = [slot, "--launcher", ROOT / "chonk_launch.py"]
@@ -128,7 +129,8 @@ def test_slot_05_preserves_every_upstream_edit():
         base_repo = Path(llama_src) if llama_src else (ROOT / "llama_src")
         if not llama_src and not (base_repo / ".git").exists():
             pytest.skip("Set CHONK_LLAMA_SRC to verify per-slot upstream line budgets against pinned base")
-        for index, parent in ((9, "89dda795846efa29a98072c053ca8d0ffc2242ce"),
+        for index, parent in ((10, "a0ded092871443600cc2e54bd80e7b780ae2161f"),
+                              (9, "89dda795846efa29a98072c053ca8d0ffc2242ce"),
                               (8, "4dbf64f88b8d62047deb5d3e488b85db004aff67"),
                               (7, "e495e6c9bbb7d29225f931ef84a037d9652b01c3"),
                               (6, "0eb58efd55e02f1537b073c5782c70e28f436b6c")):
@@ -388,6 +390,51 @@ def test_slot_14_export(tmp_path, changes, error):
     check_slot_export(tmp_path, 9, changes, error)
 
 
+def test_slot_15_manifest():
+    prior = MANIFEST.read_bytes().split(b'  "slots": [\n', 1)[1].split(b',\n    {\n      "slot": "15"', 1)[0]
+    assert hashlib.sha256(prior).hexdigest() == "0624757c80fbc29d30a8f903d7dfa7fa0329a0f9e1270db08a1b8a0d5f6cab1b"
+    slot = M["slots"][10]
+    assert slot["slot"] == "15" and slot["milestone"] == "v3.0"
+    assert slot["running_added_count"] == 209
+    assert slot["added_engine_files"] == [
+        "src/chonk/nvme-linux.cpp", "src/chonk/nvme-reader.h", "tests/chonk/test-chonk-linux-reader.cpp",
+    ]
+    assert slot["new_ctests"] == ["test-chonk-linux-reader"] and slot["required_receipts"] == []
+    for fault in ("setup", "direct", "register", "submit", "zero"):
+        assert f"test-chonk-linux-reader-{fault}" in M["required_ctests"]
+    assert slot["flags"] == ["CHONK_NVME_READ_FIXED"]
+    assert (slot["max_upstream_files"], slot["max_upstream_add"], slot["max_upstream_del"]) == (4, 118, 10)
+    budgets = {
+        "src/CMakeLists.txt": {"add": 46, "del": 0},
+        "src/llama-model.cpp": {"add": 19, "del": 0},
+        "src/llama-model.h": {"add": 5, "del": 0},
+        "src/llama-moe-cache.cpp": {"add": 48, "del": 10},
+    }
+    assert slot["allowed_upstream_paths"] == list(budgets)
+    assert slot["upstream_file_budgets"] == budgets
+
+
+@pytest.mark.parametrize("changes,error", [
+    ({
+        "src/CMakeLists.txt": (46, 0),
+        "src/llama-model.cpp": (19, 0),
+        "src/llama-model.h": (5, 0),
+        "src/llama-moe-cache.cpp": (48, 10),
+    }, None),
+    ({"src/CMakeLists.txt": (47, 0)}, "CMakeLists.txt: +47/-0"),
+    ({"src/CMakeLists.txt": (0, 1)}, "CMakeLists.txt: +0/-1"),
+    ({"src/llama-model.cpp": (20, 0)}, "llama-model.cpp: +20/-0"),
+    ({"src/llama-model.cpp": (0, 1)}, "llama-model.cpp: +0/-1"),
+    ({"src/llama-model.h": (6, 0)}, "llama-model.h: +6/-0"),
+    ({"src/llama-model.h": (0, 1)}, "llama-model.h: +0/-1"),
+    ({"src/llama-moe-cache.cpp": (49, 0)}, "llama-moe-cache.cpp: +49/-0"),
+    ({"src/llama-moe-cache.cpp": (0, 11)}, "1 files +0/-11"),
+    ({"src/llama-context.cpp": (1, 0)}, "disallowed ['src/llama-context.cpp']"),
+])
+def test_slot_15_export(tmp_path, changes, error):
+    check_slot_export(tmp_path, 10, changes, error)
+
+
 def slot_patch(index):
     slots = M["slots"][1:index + 1]
     flags = [flag for slot in slots for flag in slot["flags"]]
@@ -436,6 +483,7 @@ def test_slot_13_zero_is_a_nonempty_path():
     (3, "CHONK_HOST_RESERVATIONS"), (4, "CHONK_TIER_ENGINE"), (5, "CHONK_PREFILL_TIER"), (6, "CHONK_PREDICTIVE_BUDGET"),
     (7, "CHONK_SPEC_UNION"), (8, "CHONK_EXPERT_PACK"),
     (9, "CHONK_MMVQ_STRIP"), (9, "CHONK_CSA_INDIRECT"),
+    (10, "CHONK_NVME_READ_FIXED"),
 ])
 @pytest.mark.parametrize("source", ["registry", "engine", "launcher"])
 def test_slot_default_on(tmp_path, index, flag, source):

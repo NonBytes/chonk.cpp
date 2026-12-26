@@ -421,7 +421,13 @@
     "test-chonk-prefill-tier",
     "test-chonk-prefetch-credit",
     "test-chonk-spec-union",
-    "test-chonk-expert-pack"
+    "test-chonk-expert-pack",
+    "test-chonk-linux-reader",
+    "test-chonk-linux-reader-setup",
+    "test-chonk-linux-reader-direct",
+    "test-chonk-linux-reader-register",
+    "test-chonk-linux-reader-submit",
+    "test-chonk-linux-reader-zero"
   ],
   "build_targets": [
     "test-chonk-prefill",
@@ -471,7 +477,8 @@
     "test-chonk-prefill-tier",
     "test-chonk-prefetch-credit",
     "test-chonk-spec-union",
-    "test-chonk-expert-pack"
+    "test-chonk-expert-pack",
+    "test-chonk-linux-reader"
   ],
   "slots": [
     {
@@ -785,6 +792,50 @@
       "flags": [
         "CHONK_MMVQ_STRIP",
         "CHONK_CSA_INDIRECT"
+      ],
+      "required_receipts": []
+    },
+    {
+      "slot": "15",
+      "milestone": "v3.0",
+      "max_upstream_files": 4,
+      "max_upstream_add": 118,
+      "max_upstream_del": 10,
+      "allowed_upstream_paths": [
+        "src/CMakeLists.txt",
+        "src/llama-model.cpp",
+        "src/llama-model.h",
+        "src/llama-moe-cache.cpp"
+      ],
+      "upstream_file_budgets": {
+        "src/CMakeLists.txt": {
+          "add": 46,
+          "del": 0
+        },
+        "src/llama-model.cpp": {
+          "add": 19,
+          "del": 0
+        },
+        "src/llama-model.h": {
+          "add": 5,
+          "del": 0
+        },
+        "src/llama-moe-cache.cpp": {
+          "add": 48,
+          "del": 10
+        }
+      },
+      "added_engine_files": [
+        "src/chonk/nvme-linux.cpp",
+        "src/chonk/nvme-reader.h",
+        "tests/chonk/test-chonk-linux-reader.cpp"
+      ],
+      "running_added_count": 209,
+      "new_ctests": [
+        "test-chonk-linux-reader"
+      ],
+      "flags": [
+        "CHONK_NVME_READ_FIXED"
       ],
       "required_receipts": []
     }
