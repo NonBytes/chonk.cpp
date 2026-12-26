@@ -409,7 +409,7 @@ We have not measured Hy4.1-flash `IQ2_M-Q6p` against BF16. For the other models,
 </details>
 ### Source builds
 
-This staging checkout applies [patches/chonk-v2.4.patch](patches/chonk-v2.4.patch) to `llama.cpp` base `5090ef2882aa8c665218b633b840ef48afd186c0` for engine `18320f86ab301492607ae1696164cae87e1a8476`. To build the published binaries from source, start from the corresponding release tag.
+This staging checkout applies [patches/chonk-v2.4.patch](patches/chonk-v2.4.patch) to `llama.cpp` base `5090ef2882aa8c665218b633b840ef48afd186c0` for engine `04c4aaa9128245b6e8fa2dee4cc7b85be20b8b10`. To build the published binaries from source, start from the corresponding release tag.
 
 On Linux, run `bash scripts/build_linux_cuda.sh --v2.4 --portable`. See the [Linux guide](docs/LINUX.md) for build options and the [release guide](docs/V2_RELEASE_ROADMAP.md) for bundle contents.
 
