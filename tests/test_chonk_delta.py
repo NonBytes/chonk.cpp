@@ -93,7 +93,7 @@ def test_manifest_and_workflow():
         assert set(slot["new_ctests"]) <= set(M["required_ctests"]) & set(M["build_targets"])
     workflow = WORKFLOW.read_text(encoding="ascii")
     delta.workflow(workflow, M)
-    assert "--slot 13 --workflow" in workflow
+    assert "--slot 14 --workflow" in workflow
     assert "python3 scripts/check_chonk_delta.py --manifest scripts/chonk_delta.json" in workflow
 
 
@@ -111,8 +111,9 @@ def test_live_patch_matches_chonk_delta_manifest():
             "d5e9d060ab7eebfe0f5e276fc1d3cace1265c307faf64e0cd100a49e4145f56e": "10",
             "eef01eaed760679a3fcc46037bfbcd5ddae9c6662c8366cc845ec0f1c9b09197": "11",
             "1e07bdbb6491d81c4025ab28e595223fab0feb5c2bce49b4716640c443449fb3": "12",
-        }.get(digest, "13")
-        if slot in ("08", "09", "10", "11", "12", "13"):
+            "bc75b41c270198f35bd6a38b57bdde63519b01cccd42bdea464a8e076d335487": "13",
+        }.get(digest, "14")
+        if slot >= "08":
             check_slot_defaults(PATCH.read_bytes().decode(), slot, ROOT / "chonk_launch.py")
         args = [slot, "--launcher", ROOT / "chonk_launch.py"]
     result = invoke("--patch", PATCH, "--workflow", WORKFLOW, "--slot", *args)
@@ -127,7 +128,8 @@ def test_slot_05_preserves_every_upstream_edit():
         base_repo = Path(llama_src) if llama_src else (ROOT / "llama_src")
         if not llama_src and not (base_repo / ".git").exists():
             pytest.skip("Set CHONK_LLAMA_SRC to verify per-slot upstream line budgets against pinned base")
-        for index, parent in ((8, "4dbf64f88b8d62047deb5d3e488b85db004aff67"),
+        for index, parent in ((9, "89dda795846efa29a98072c053ca8d0ffc2242ce"),
+                              (8, "4dbf64f88b8d62047deb5d3e488b85db004aff67"),
                               (7, "e495e6c9bbb7d29225f931ef84a037d9652b01c3"),
                               (6, "0eb58efd55e02f1537b073c5782c70e28f436b6c")):
             current = M["slots"][index]
@@ -345,6 +347,47 @@ def test_slot_13_export(tmp_path, changes, error):
     check_slot_export(tmp_path, 8, changes, error)
 
 
+def test_slot_14_manifest():
+    prior = MANIFEST.read_bytes().split(b'  "slots": [\n', 1)[1].split(b',\n    {\n      "slot": "14"', 1)[0]
+    assert hashlib.sha256(prior).hexdigest() == "ff2b379f14548b4b1a90f33bcf0660193eafd289b8944ec63b02b924a5ebbff0"
+    slot = M["slots"][9]
+    assert slot["slot"] == "14" and slot["milestone"] == "v3.0"
+    assert slot["running_added_count"] == 206
+    assert slot["added_engine_files"] == ["ggml/src/ggml-cuda/chonk/slot14.cuh", "ggml/src/ggml-cuda/chonk/mmvq-strip.cuh"]
+    assert slot["new_ctests"] == [] and slot["required_receipts"] == []
+    assert slot["flags"] == ["CHONK_MMVQ_STRIP", "CHONK_CSA_INDIRECT"]
+    assert (slot["max_upstream_files"], slot["max_upstream_add"], slot["max_upstream_del"]) == (4, 133, 6)
+    budgets = {
+        "ggml/src/ggml-cuda/mmvq.cu": {"add": 10, "del": 0},
+        "ggml/src/ggml-cuda/lightning-indexer.cu": {"add": 84, "del": 4},
+        "ggml/src/ggml-cuda/fusion.cu": {"add": 23, "del": 0},
+        "src/models/bailingmoe3.cpp": {"add": 16, "del": 2},
+    }
+    assert slot["allowed_upstream_paths"] == list(budgets)
+    assert slot["upstream_file_budgets"] == budgets
+
+
+@pytest.mark.parametrize("changes,error", [
+    ({
+        "ggml/src/ggml-cuda/mmvq.cu": (10, 0),
+        "ggml/src/ggml-cuda/lightning-indexer.cu": (84, 4),
+        "ggml/src/ggml-cuda/fusion.cu": (23, 0),
+        "src/models/bailingmoe3.cpp": (16, 2),
+    }, None),
+    ({"ggml/src/ggml-cuda/mmvq.cu": (11, 0)}, "mmvq.cu: +11/-0"),
+    ({"ggml/src/ggml-cuda/mmvq.cu": (0, 1)}, "mmvq.cu: +0/-1"),
+    ({"ggml/src/ggml-cuda/lightning-indexer.cu": (85, 0)}, "lightning-indexer.cu: +85/-0"),
+    ({"ggml/src/ggml-cuda/lightning-indexer.cu": (0, 5)}, "lightning-indexer.cu: +0/-5"),
+    ({"ggml/src/ggml-cuda/fusion.cu": (24, 0)}, "fusion.cu: +24/-0"),
+    ({"ggml/src/ggml-cuda/fusion.cu": (0, 1)}, "fusion.cu: +0/-1"),
+    ({"src/models/bailingmoe3.cpp": (17, 0)}, "bailingmoe3.cpp: +17/-0"),
+    ({"src/models/bailingmoe3.cpp": (0, 3)}, "bailingmoe3.cpp: +0/-3"),
+    ({"src/llama-context.cpp": (1, 0)}, "disallowed ['src/llama-context.cpp']"),
+])
+def test_slot_14_export(tmp_path, changes, error):
+    check_slot_export(tmp_path, 9, changes, error)
+
+
 def slot_patch(index):
     slots = M["slots"][1:index + 1]
     flags = [flag for slot in slots for flag in slot["flags"]]
@@ -367,7 +410,7 @@ def check_slot_export(tmp_path, index, changes, error):
         assert error in result.stderr
     else:
         assert f"PASS slot {slot['slot']}: 99 upstream, {slot['running_added_count']} added" in result.stdout
-        if slot["slot"] in ("08", "09", "10", "11", "12", "13"):
+        if slot["slot"] >= "08":
             check_slot_defaults(after, slot["slot"])
 
 
@@ -392,6 +435,7 @@ def test_slot_13_zero_is_a_nonempty_path():
 @pytest.mark.parametrize("index,flag", [
     (3, "CHONK_HOST_RESERVATIONS"), (4, "CHONK_TIER_ENGINE"), (5, "CHONK_PREFILL_TIER"), (6, "CHONK_PREDICTIVE_BUDGET"),
     (7, "CHONK_SPEC_UNION"), (8, "CHONK_EXPERT_PACK"),
+    (9, "CHONK_MMVQ_STRIP"), (9, "CHONK_CSA_INDIRECT"),
 ])
 @pytest.mark.parametrize("source", ["registry", "engine", "launcher"])
 def test_slot_default_on(tmp_path, index, flag, source):

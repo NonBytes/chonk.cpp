@@ -745,6 +745,48 @@
         "CHONK_EXPERT_PACK"
       ],
       "required_receipts": []
+    },
+    {
+      "slot": "14",
+      "milestone": "v3.0",
+      "max_upstream_files": 4,
+      "max_upstream_add": 133,
+      "max_upstream_del": 6,
+      "allowed_upstream_paths": [
+        "ggml/src/ggml-cuda/mmvq.cu",
+        "ggml/src/ggml-cuda/lightning-indexer.cu",
+        "ggml/src/ggml-cuda/fusion.cu",
+        "src/models/bailingmoe3.cpp"
+      ],
+      "upstream_file_budgets": {
+        "ggml/src/ggml-cuda/mmvq.cu": {
+          "add": 10,
+          "del": 0
+        },
+        "ggml/src/ggml-cuda/lightning-indexer.cu": {
+          "add": 84,
+          "del": 4
+        },
+        "ggml/src/ggml-cuda/fusion.cu": {
+          "add": 23,
+          "del": 0
+        },
+        "src/models/bailingmoe3.cpp": {
+          "add": 16,
+          "del": 2
+        }
+      },
+      "added_engine_files": [
+        "ggml/src/ggml-cuda/chonk/slot14.cuh",
+        "ggml/src/ggml-cuda/chonk/mmvq-strip.cuh"
+      ],
+      "running_added_count": 206,
+      "new_ctests": [],
+      "flags": [
+        "CHONK_MMVQ_STRIP",
+        "CHONK_CSA_INDIRECT"
+      ],
+      "required_receipts": []
     }
   ]
 }

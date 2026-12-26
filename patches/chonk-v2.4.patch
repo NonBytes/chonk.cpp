@@ -23627,6 +23627,233 @@ index 0000000000000000000000000000000000000000..743f17bfa90f97654689f7ff64b80a22
 +}
 +
 +} // namespace chonk
+diff --git a/ggml/src/ggml-cuda/chonk/mmvq-strip.cuh b/ggml/src/ggml-cuda/chonk/mmvq-strip.cuh
+new file mode 100644
+index 0000000000000000000000000000000000000000..2db0a45a108783e0a2ed2ae7b9672a14bbaa2a0b
+--- /dev/null
++++ b/ggml/src/ggml-cuda/chonk/mmvq-strip.cuh
+@@ -0,0 +1,221 @@
++#pragma once
++
++#include "slot14.cuh"
++#include "ggml-chonk-sparse-down.h"
++
++bool chonk_sweep_active(const ggml_backend_cuda_context & ctx);
++
++namespace chonk_slot14 {
++
++template<bool MX>
++struct fragment {
++    int q[MX ? 4 : 8];
++    float d;
++};
++
++template<ggml_type T>
++static __device__ __forceinline__ float iq_dot(const void * x, int b, int g, const fragment<false> & y) {
++    using block = std::conditional_t<T == GGML_TYPE_IQ2_XS, block_iq2_xs, block_iq2_s>;
++    const block & a = static_cast<const block *>(x)[b];
++    int s0 = 0, s1 = 0;
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        const int j = 4*g + i;
++        uint64_t grid;
++        uint32_t signs;
++        if constexpr (T == GGML_TYPE_IQ2_XS) {
++            const uint16_t v = a.qs[j];
++            grid = iq2xs_grid[v & 511];
++            signs = unpack_ksigns(v >> 9);
++        } else {
++            grid = iq2s_grid[a.qs[j] | (((a.qh[g] >> (2*i)) & 3) << 8)];
++            signs = uint32_t(a.qs[32 + j]) * 0x01010101u;
++        }
++        const unsigned m0 = __vcmpne4(signs & 0x08040201u, 0);
++        const unsigned m1 = __vcmpne4(signs & 0x80402010u, 0);
++        const int lo = int(__vsub4(uint32_t(grid) ^ m0, m0));
++        const int hi = int(__vsub4(uint32_t(grid >> 32) ^ m1, m1));
++        if (i < 2) {
++            s0 = ggml_cuda_dp4a(lo, y.q[2*i], s0);
++            s0 = ggml_cuda_dp4a(hi, y.q[2*i+1], s0);
++        } else {
++            s1 = ggml_cuda_dp4a(lo, y.q[2*i], s1);
++            s1 = ggml_cuda_dp4a(hi, y.q[2*i+1], s1);
++        }
++    }
++    const int sc = a.scales[g];
++    const int z = (s0*(sc & 15) + s1*(sc >> 4) + (s0+s1)/2)/4;
++    const float d = __half2float(a.d) * y.d;
++    return d * z;
++}
++
++template<bool Fast>
++static __device__ __forceinline__ float mx_dot(const void * x, int b, int g, const fragment<true> & y) {
++    const block_mxfp4 & a = static_cast<const block_mxfp4 *>(x)[b];
++    int s = 0;
++#pragma unroll
++    for (int i = 0; i < 2; ++i) {
++        const int2 v = mxfp4_unpack<Fast>(get_int_b1(a.qs, 2*g+i));
++        s = ggml_cuda_dp4a(v.x, y.q[i], s);
++        s = ggml_cuda_dp4a(v.y, y.q[i+2], s);
++    }
++    const float d = ggml_cuda_e8m0_to_fp32(a.e) * 0.5f * y.d;
++    return d * mxfp4_dot_float<Fast>(s);
++}
++
++template<ggml_type T, bool Fast>
++static __global__ __launch_bounds__(128, 4) void strip(
++        const void * x, const block_q8_1 * y, const int32_t * ids, float * out,
++        int k, int m, int experts, int ny, int pitch) {
++    constexpr bool mx = T == GGML_TYPE_MXFP4;
++    constexpr int steps = mx ? 4 : 2;
++    constexpr int groups = mx ? 2 : 8;
++    constexpr int qk = ggml_cuda_type_traits<T>::qk;
++    static_assert(qk == (mx ? 32 : 256) && QK8_1 == 32);
++    static_assert(get_vdr_mmvq(T) == 2 && ggml_cuda_type_traits<T>::qi == 2*groups);
++    const int l = threadIdx.x, w = threadIdx.y, t = 32*w + l;
++    const int a = blockIdx.y, p = gridDim.x, hmax = (m+3)/4;
++    ggml_cuda_pdl_sync();
++    const int id = ids[a];
++    out += int64_t(a)*m;
++    if (id < 0) {
++        if (l == 0) {
++            for (int h = blockIdx.x; h < hmax; h += p) {
++                if (4*h+w < m) {
++                    out[4*h+w] = 0.0f;
++                }
++            }
++        }
++        return;
++    }
++    if (id >= experts) {
++        __trap();
++        return;
++    }
++    const int blocks = k/qk;
++    const int g = t % groups;
++    y += (a % ny)*pitch;
++    fragment<mx> f[steps];
++#pragma unroll
++    for (int j = 0; j < steps; ++j) {
++        const int u = t + 128*j;
++        if (u/groups < blocks) {
++            const block_q8_1 & v = y[mx ? u/2 : u];
++            f[j].d = __low2float(v.ds);
++#pragma unroll
++            for (int i = 0; i < (mx ? 4 : 8); ++i) {
++                const int word = mx ? 2*g + (i & 1) + 4*(i >> 1) : i;
++                f[j].q[i] = get_int_b4(v.qs, word);
++            }
++        }
++    }
++    __shared__ float sh[2][4][3][32];
++    int page = 0;
++    for (int h = blockIdx.x; h < hmax; h += p, page ^= 1) {
++        float own = 0.0f;
++#pragma unroll
++        for (int r = 0; r < 4; ++r) {
++            const int row = 4*h+r;
++            float v = 0.0f;
++            if (row < m) {
++                const int base = (id*m + row)*blocks;
++#pragma unroll
++                for (int j = 0; j < steps; ++j) {
++                    const int b = (t + 128*j)/groups;
++                    if (b < blocks) {
++                        if constexpr (mx) {
++                            v += mx_dot<Fast>(x, base+b, g, f[j]);
++                        } else {
++                            v += iq_dot<T>(x, base+b, g, f[j]);
++                        }
++                    }
++                }
++            }
++            if (r == w) {
++                own = v;
++            } else {
++                sh[page][r][w - int(w > r)][l] = v;
++            }
++        }
++        __syncthreads();
++        float s = w == 0 ? own : sh[page][w][0][l];
++#pragma unroll
++        for (int j = 1; j < 4; ++j) {
++            s += j == w ? own : sh[page][w][j - int(j > w)][l];
++        }
++        const float total = warp_reduce_sum<32, true>(s);
++        if (l == 0 && 4*h+w < m) {
++            out[4*h+w] = total;
++        }
++    }
++}
++
++template<ggml_type T, bool Fast = false>
++static bool run_strip(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const block_q8_1 * y,
++        const ggml_tensor * ids, ggml_tensor * dst, int ny, int pitch) {
++    const int dev = ctx.device;
++    const auto & d = ggml_cuda_info().devices[dev];
++    const int k = int(x->ne[0]), m = int(x->ne[1]), a = int(dst->ne[1]);
++    const auto table = get_device_table_id(d.cc);
++    const auto flags = mmvq_flags_ncols_dst_1<T>(d.cc, table, d.warp_size, k, true);
++    if (table != MMVQ_PARAMETERS_GENERIC || flags.first || flags.second ||
++            calc_nwarps(T, 1, table) != 4 || calc_rows_per_block(T, 1, table, false, 4) != 1) {
++        return false;
++    }
++    static thread_local int cache[GGML_CUDA_MAX_DEVICES]{};
++    const auto fn = strip<T, Fast>;
++    const int active = capacity(cache[dev], dev, ctx.stream(), reinterpret_cast<const void *>(fn), 128);
++    if (active < 2) {
++        return false;
++    }
++    const int p = (d.nsm*active + a-1)/a;
++    if ((m+3)/4 < 2*p) {
++        return false;
++    }
++    const ggml_cuda_kernel_launch_params config(dim3(p, a), dim3(32, 4), 0, ctx.stream());
++    ggml_cuda_kernel_launch(fn, config, static_cast<const void *>(x->data), y,
++        static_cast<const int32_t *>(ids->data), static_cast<float *>(dst->data), k, m, int(x->ne[2]), ny, pitch);
++    return true;
++}
++
++static bool try_strip(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * src,
++        const ggml_tensor * ids, const void * q8, ggml_tensor * dst, int64_t pitch) {
++    static const bool enabled = [] {
++        const char * s = std::getenv("CHONK_MMVQ_STRIP");
++        return s && std::strcmp(s, "1") == 0;
++    }();
++    if (!enabled || !target(ctx.device) || ctx.curr_stream_no != 0 || chonk_sweep_active(ctx) ||
++            dst->op != GGML_OP_MUL_MAT_ID || dst->op_params[15] == CHONK_SPARSE_DOWN_TAG ||
++            dst->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 || !q8 ||
++            (x->type != GGML_TYPE_IQ2_XS && x->type != GGML_TYPE_IQ2_S && x->type != GGML_TYPE_MXFP4)) {
++        return false;
++    }
++    const int64_t k = x->ne[0], m = x->ne[1], e = x->ne[2], a = dst->ne[1], ny = src->ne[1];
++    if (!(k == 5120 || k == 6144 || k == 7168 || k == 8192 || (k == 4096 && x->type == GGML_TYPE_MXFP4)) ||
++            m < 1 || m > INT32_MAX/16 || e < 1 || e > INT32_MAX/(m*(k/ggml_blck_size(x->type))) ||
++            x->ne[3] != 1 || src->ne[0] != k || (ny != 1 && ny != a) || src->ne[2] != 1 || src->ne[3] != 1 ||
++            dst->ne[0] != m || a < 1 || a > 16 || dst->ne[2] != 1 || dst->ne[3] != 1 ||
++            ids->ne[0] != a || !ggml_is_vector(ids) || pitch < k/32 || pitch > INT32_MAX/16 ||
++            !ggml_is_contiguous(x) || !ggml_is_contiguous(dst) || !ggml_is_contiguous(ids) ||
++            ((uintptr_t(x->data) | uintptr_t(q8) | uintptr_t(ids->data) | uintptr_t(dst->data)) & 3)) {
++        return false;
++    }
++    const auto buft = ggml_backend_cuda_buffer_type(ctx.device);
++    if (!local(x, buft) || !local(ids, buft) || !local(dst, buft) ||
++            ggml_backend_buffer_get_usage(x->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
++        return false;
++    }
++    const auto y = static_cast<const block_q8_1 *>(q8);
++    switch (x->type) {
++        case GGML_TYPE_IQ2_XS: return run_strip<GGML_TYPE_IQ2_XS>(ctx, x, y, ids, dst, int(ny), int(pitch));
++        case GGML_TYPE_IQ2_S:  return run_strip<GGML_TYPE_IQ2_S>(ctx, x, y, ids, dst, int(ny), int(pitch));
++        case GGML_TYPE_MXFP4:
++            if (ggml_cuda_zero_i2f_mxfp4()) {
++                return run_strip<GGML_TYPE_MXFP4, true>(ctx, x, y, ids, dst, int(ny), int(pitch));
++            }
++            return run_strip<GGML_TYPE_MXFP4>(ctx, x, y, ids, dst, int(ny), int(pitch));
++        default: return false;
++    }
++}
++
++}
 diff --git a/ggml/src/ggml-cuda/chonk/moe-cache-validate.h b/ggml/src/ggml-cuda/chonk/moe-cache-validate.h
 new file mode 100644
 index 0000000000000000000000000000000000000000..1476f3e47f6a894796817dded160b53ebd653277
@@ -24270,6 +24497,51 @@ index 0000000000000000000000000000000000000000..091535f41b9edbf6130cda30a9f4bb78
 +        (const int32_t *) dst->src[1]->data,
 +        (float *) dst->data,
 +        k);
++}
+diff --git a/ggml/src/ggml-cuda/chonk/slot14.cuh b/ggml/src/ggml-cuda/chonk/slot14.cuh
+new file mode 100644
+index 0000000000000000000000000000000000000000..090835df7aaa4873bc73311c738bdc0813eddef3
+--- /dev/null
++++ b/ggml/src/ggml-cuda/chonk/slot14.cuh
+@@ -0,0 +1,39 @@
++#pragma once
++
++#include "../common-arch.cuh"
++#include "../common-context.cuh"
++
++namespace chonk_slot14 {
++
++inline bool target(int dev) {
++    const auto & d = ggml_cuda_info().devices[dev];
++    return (d.cc == GGML_CUDA_CC_AMPERE_GA10X || d.cc == GGML_CUDA_CC_ADA_LOVELACE ||
++            d.cc == GGML_CUDA_CC_BLACKWELL) && d.warp_size == 32 && d.nsm > 0 &&
++            ggml_cuda_highest_compiled_arch(d.cc) == d.cc;
++}
++
++inline bool local(const ggml_tensor * t, ggml_backend_buffer_type_t buft) {
++    return t && t->data && t->buffer && ggml_backend_buffer_get_type(t->buffer) == buft;
++}
++
++inline int capacity(int & cached, int dev, cudaStream_t stream, const void * fn, int threads) {
++    if (cached) {
++        return cached;
++    }
++    cudaStreamCaptureStatus state;
++    CUDA_CHECK(cudaStreamIsCapturing(stream, &state));
++    if (state != cudaStreamCaptureStatusNone) {
++        return 0;
++    }
++    cudaFuncAttributes a{};
++    CUDA_CHECK(cudaFuncGetAttributes(&a, fn));
++    if (a.binaryVersion * 10 != ggml_cuda_info().devices[dev].cc || a.maxThreadsPerBlock < threads ||
++            a.numRegs > 128 || a.localSizeBytes != 0 || a.sharedSizeBytes > 48 * 1024) {
++        return cached = -1;
++    }
++    int active = 0;
++    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active, fn, threads, 0));
++    return cached = active < 2 ? -1 : (active < 4 ? active : 4);
++}
++
 +}
 diff --git a/ggml/src/ggml-cuda/chonk/sparse-down.cu b/ggml/src/ggml-cuda/chonk/sparse-down.cu
 new file mode 100644
@@ -26147,7 +26419,7 @@ index 55f66c46910309d73f3700c688673405c00a7a26..43a4b9bed1defa8de88090256068bdc6
      switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
          case BEST_FATTN_KERNEL_NONE:
 diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
-index 5d131a06cec69f4785816346bfb859d5d2e19f1e..69e640b1d6f598596595580f43c8b710a5734e5b 100644
+index 5d131a06cec69f4785816346bfb859d5d2e19f1e..3c3175e890618bfb97fed0fd920b88852a4ea798 100644
 --- a/ggml/src/ggml-cuda/fusion.cu
 +++ b/ggml/src/ggml-cuda/fusion.cu
 @@ -1,22 +1,35 @@
@@ -26650,7 +26922,7 @@ index 5d131a06cec69f4785816346bfb859d5d2e19f1e..69e640b1d6f598596595580f43c8b710
          out_nodes[k] = i + k;
      }
      // src0 can share memory with a member's output on an RPC server (no buffer is marked COMPUTE there); src1 is read only as q8_1 rows
-@@ -2172,8 +2563,599 @@ static int ggml_cuda_try_fuse_mul_mat_vec_q_group(ggml_backend_cuda_context * cu
+@@ -2172,8 +2563,603 @@ static int ggml_cuda_try_fuse_mul_mat_vec_q_group(ggml_backend_cuda_context * cu
      return n - 1;
  }
  
@@ -27243,6 +27515,10 @@ index 5d131a06cec69f4785816346bfb859d5d2e19f1e..69e640b1d6f598596595580f43c8b710
 +}
 +#endif
 +
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
++bool chonk_try_pool_indexer(ggml_backend_cuda_context & ctx, const ggml_tensor * gather, ggml_tensor * dst);
++#endif
++
  int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 +#if defined(CHONK_SM120A_MXFP4_TC) && CHONK_SM120A_MXFP4_TC
 +    if (int n = try_sm120a_mxfp4_pair(*cuda_ctx, cgraph, i)) return n;
@@ -27250,7 +27526,31 @@ index 5d131a06cec69f4785816346bfb859d5d2e19f1e..69e640b1d6f598596595580f43c8b710
      if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
          return n;
      }
-@@ -2186,6 +3168,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+@@ -2181,11 +3167,35 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+     ggml_tensor * node = cgraph->nodes[i];
+ 
+     if (node->op == GGML_OP_GET_ROWS) {
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
++        static const bool pool_indirect = [] {
++            const char * s = std::getenv("CHONK_CSA_INDIRECT");
++            return s && std::strcmp(s, "1") == 0;
++        }();
++        if (pool_indirect && i+2 < cgraph->n_nodes && cuda_ctx->curr_stream_no == 0 &&
++                cuda_ctx->stream_context().concurrent_events.empty() && !ggml_cuda_internal_async_open(*cuda_ctx)) {
++            const int out = i+2;
++            const ggml_op ops[] = {GGML_OP_GET_ROWS, GGML_OP_RESHAPE, GGML_OP_LIGHTNING_INDEXER};
++            auto view = cgraph->nodes[i+1];
++            auto score = cgraph->nodes[out];
++            if (view->src[0] == node && score->src[1] == view &&
++                    ggml_can_fuse_subgraph(cgraph, i, 3, ops, &out, 1) &&
++                    ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, &out, 1, nullptr, true) &&
++                    chonk_try_pool_indexer(*cuda_ctx, node, score)) {
++                return 2;
++            }
++        }
++#endif
+         if (int n = ggml_cuda_try_fuse_ssm_conv_hist(cuda_ctx, cgraph, i)) {
+             return n;
          }
      }
  
@@ -27262,7 +27562,7 @@ index 5d131a06cec69f4785816346bfb859d5d2e19f1e..69e640b1d6f598596595580f43c8b710
      if (node->op == GGML_OP_CONCAT || ggml_cuda_is_cast(node)) {
          if (int n = ggml_cuda_try_fuse_ssm_conv_state(cuda_ctx, cgraph, i)) {
              return n;
-@@ -2193,11 +3180,45 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+@@ -2193,11 +3203,45 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
      }
  
      if (node->op == GGML_OP_RMS_NORM) {
@@ -27308,7 +27608,7 @@ index 5d131a06cec69f4785816346bfb859d5d2e19f1e..69e640b1d6f598596595580f43c8b710
      // a scaled matmul only takes part in the gate/up/GLU fusion, which passes its weight scale on
      const bool scaled_mm = (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && ggml_get_src_scale(node, 0);
  
-@@ -2216,6 +3237,14 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+@@ -2216,6 +3260,14 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
              fusion.shared_up = shared->src[1]->src[0];
              fusion.shared_gate = shared->src[0]->src[0];
              fusion.shared_dst = shared;
@@ -27323,7 +27623,7 @@ index 5d131a06cec69f4785816346bfb859d5d2e19f1e..69e640b1d6f598596595580f43c8b710
              ggml_cuda_mul_mat_vec_q(*cuda_ctx, up->src[0], up->src[1], up->src[2], routed, &fusion);
              return 5;
          }
-@@ -2234,7 +3263,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+@@ -2234,7 +3286,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
      }
  
      // gated_delta_net -> cpy: scatter recurrent-state snapshots into the cache
@@ -27332,7 +27632,7 @@ index 5d131a06cec69f4785816346bfb859d5d2e19f1e..69e640b1d6f598596595580f43c8b710
          ggml_cuda_gated_delta_net_fused_cache fused_state_cpy;
          const int nodes_to_skip = ggml_cuda_try_gdn_cache_fusion(cgraph, i, fused_state_cpy);
          if (nodes_to_skip > 0) {
-@@ -2320,6 +3349,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+@@ -2320,6 +3372,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                  if (ggml_can_fuse_subgraph(cgraph, i, ops.size(), ops.data(), out_nodes, 2) &&
                          ggml_cuda_should_use_topk_moe(node, logits, weights, ids) &&
                          ggml_cuda_check_fusion_memory_ranges(cgraph, i, ops.size(), out_nodes, 2, logits_may_alias)) {
@@ -27340,7 +27640,7 @@ index 5d131a06cec69f4785816346bfb859d5d2e19f1e..69e640b1d6f598596595580f43c8b710
                      ggml_cuda_op_topk_moe(*cuda_ctx, logits, weights, ids, denom, scale, bias, args);
                      return ops.size() - 1;
                  }
-@@ -2335,6 +3365,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+@@ -2335,6 +3388,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                  if (ggml_can_fuse_subgraph(cgraph, i, ops.size(), ops.data(), out_nodes, 2) &&
                          ggml_cuda_should_use_topk_moe(softmax, logits, weights, ids) &&
                          ggml_cuda_check_fusion_memory_ranges(cgraph, i, ops.size(), out_nodes, 2, logits_may_alias)) {
@@ -27348,7 +27648,7 @@ index 5d131a06cec69f4785816346bfb859d5d2e19f1e..69e640b1d6f598596595580f43c8b710
                      ggml_cuda_op_topk_moe(*cuda_ctx, logits, weights, ids, denom, scale, bias, args);
                      return ops.size() - 1;
                  }
-@@ -2526,6 +3557,15 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+@@ -2526,6 +3580,15 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                  fusion_data.glu_op     = ggml_get_glu_op(glu);
                  fusion_data.glu_limit  = ggml_get_op_params_f32(glu, 3);
  
@@ -27364,7 +27664,7 @@ index 5d131a06cec69f4785816346bfb859d5d2e19f1e..69e640b1d6f598596595580f43c8b710
                  ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
                  fused_mul_mat_vec = true;
                  fused_node_count  = 5;
-@@ -2569,6 +3609,15 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+@@ -2569,6 +3632,15 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                  fusion_data.glu_op     = ggml_get_glu_op(glu);
                  fusion_data.glu_limit  = ggml_get_op_params_f32(glu, 3);
  
@@ -27380,7 +27680,7 @@ index 5d131a06cec69f4785816346bfb859d5d2e19f1e..69e640b1d6f598596595580f43c8b710
                  ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
                  fused_mul_mat_vec = true;
                  fused_node_count  = 3;
-@@ -2584,6 +3633,15 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+@@ -2584,6 +3656,15 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                  fusion_data.glu_limit  = ggml_get_op_params_f32(glu, 3);
                  fusion_data.prec_src1  = ggml_prec_get_src(up, 1);
  
@@ -27396,7 +27696,7 @@ index 5d131a06cec69f4785816346bfb859d5d2e19f1e..69e640b1d6f598596595580f43c8b710
                  ggml_cuda_mul_mat_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
                  fused_mul_mat_vec = true;
                  fused_node_count  = 3;
-@@ -2660,6 +3718,15 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+@@ -2660,6 +3741,15 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
          }
  
          if (ggml_cuda_should_fuse_mul_mat_vec_q(mm_node)) {
@@ -27412,7 +27712,7 @@ index 5d131a06cec69f4785816346bfb859d5d2e19f1e..69e640b1d6f598596595580f43c8b710
              ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, bias_node, &fusion_data);
              fused_mul_mat_vec = true;
              fused_node_count  = 2;
-@@ -2718,11 +3785,13 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+@@ -2718,11 +3808,13 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
      }
  
      if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SSM_CONV, GGML_OP_ADD, GGML_OP_UNARY }, { GGML_UNARY_OP_SILU })) {
@@ -27426,7 +27726,7 @@ index 5d131a06cec69f4785816346bfb859d5d2e19f1e..69e640b1d6f598596595580f43c8b710
          ggml_cuda_op_ssm_conv(*cuda_ctx, node, /*bias_add_node=*/ nullptr, cgraph->nodes[i + 1]);
          return 1;
      }
-@@ -2734,7 +3803,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+@@ -2734,7 +3826,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
          return 1;
      }
  
@@ -27439,7 +27739,7 @@ index 5d131a06cec69f4785816346bfb859d5d2e19f1e..69e640b1d6f598596595580f43c8b710
          ggml_cuda_op_relu_sqr(*cuda_ctx, node, cgraph->nodes[i + 1]);
          return 1;
      }
-@@ -2756,6 +3830,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+@@ -2756,6 +3853,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
      }
  
      if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE }, { GGML_UNARY_OP_TANH })) {
@@ -27447,7 +27747,7 @@ index 5d131a06cec69f4785816346bfb859d5d2e19f1e..69e640b1d6f598596595580f43c8b710
          ggml_cuda_op_softcap(*cuda_ctx, cgraph->nodes[i + 2], node);
          return 2;
      }
-@@ -2781,6 +3856,7 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
+@@ -2781,6 +3879,7 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
      for (int i = 0; i < cgraph->n_nodes; ++i) {
          ggml_cuda_gather_ssm_conv_state(cgraph, i, params);
          ggml_cuda_gather_gdn_prologue(cgraph, i, params);
@@ -27455,7 +27755,7 @@ index 5d131a06cec69f4785816346bfb859d5d2e19f1e..69e640b1d6f598596595580f43c8b710
      }
      for (int i = 0; i + 5 < cgraph->n_nodes; ++i) {
          if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT_ID) {
-@@ -2793,11 +3869,38 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
+@@ -2793,11 +3892,38 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
              if (cgraph->nodes[j]->op != GGML_OP_MUL_MAT || !ggml_cuda_match_shared_expert(cgraph, i, j)) {
                  continue;
              }
@@ -27495,7 +27795,7 @@ index 5d131a06cec69f4785816346bfb859d5d2e19f1e..69e640b1d6f598596595580f43c8b710
              i += 5;
              break;
          }
-@@ -2975,8 +4078,15 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
+@@ -2975,8 +4101,15 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
  
      for (int i = 0; i + 1 < cgraph->n_nodes; ++i) {
          ggml_tensor * node = cgraph->nodes[i];
@@ -33994,7 +34294,7 @@ index 43f6bff72475e5ee6e02b801a712bd0b0ae4d239..dd0789724e3effc050e27bf7b96a99a3
  // before the backend waits for its stream: call the functions of the host calls of the stream, until it is idle
  void ggml_cuda_internal_async_serve(ggml_backend_cuda_context & ctx);
 diff --git a/ggml/src/ggml-cuda/lightning-indexer.cu b/ggml/src/ggml-cuda/lightning-indexer.cu
-index 62eb61cb64d046d389dd8fba52c4089ebafd0212..db71bf13ce683a56e6f2f76b6f26b85d88bd9f94 100644
+index 62eb61cb64d046d389dd8fba52c4089ebafd0212..19573764a1422070b5076fa870f00989132b76d6 100644
 --- a/ggml/src/ggml-cuda/lightning-indexer.cu
 +++ b/ggml/src/ggml-cuda/lightning-indexer.cu
 @@ -1,4 +1,5 @@
@@ -34003,16 +34303,63 @@ index 62eb61cb64d046d389dd8fba52c4089ebafd0212..db71bf13ce683a56e6f2f76b6f26b85d
  #include "common-context.cuh"
  #include "common-reduce.cuh"
  #include "common-math.cuh"
-@@ -6,6 +7,8 @@
+@@ -6,6 +7,12 @@
  #include "fattn-vec-quant.cuh"
  #include "convert.cuh"
  #include "mma.cuh"
 +#include <cstdlib>
 +#include <cstring>
++#include <type_traits>
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
++#include "chonk/slot14.cuh"
++#endif
  
  // tokens scored per block by the tile kernel
  #define LIGHTNING_INDEXER_TILE_TOKENS 8
-@@ -334,9 +337,9 @@ static __global__ void lightning_indexer_kernel_vec(
+@@ -190,9 +197,16 @@ static __global__ void lightning_indexer_kernel_mma(
+ // thanks to that one warp operating on float4 processes whole indexer K/Q vectors
+ // 32 * 4 = 128 (N_EMBD)
+ 
+-template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K>
++struct chonk_pool_keys {
++    const char * data;
++    const int32_t * cell;
++    int64_t rows;
++    size_t pitch;
++};
++
++template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K, typename Key>
+ static __global__ void lightning_indexer_kernel_vec(
+-        const float * Q, const char * K, const float * W, const half * M, float * dst,
++        const float * Q, Key K, const float * W, const half * M, float * dst,
+         int64_t n_stream, int64_t n_batch, int64_t n_kv,
+         size_t nb1, size_t nb2, size_t nb3,
+         size_t nbq1, size_t nbq2, size_t nbq3,
+@@ -229,8 +243,21 @@ static __global__ void lightning_indexer_kernel_vec(
+         for (int k = 0; k < K_VECS_PER_WARP; ++k) {
+             int i_kv = start_kv + k;
+             if (i_kv < n_kv) {
+-                const float4 * k_base = (const float4 *) ((const char *) K + i_kv*nbk2 + i_stream*nbk3);
+-                k_reg_f[k] = k_base[i_lane];
++                if constexpr (std::is_same_v<Key, chonk_pool_keys>) {
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
++                    const int cell = K.cell[i_kv];
++                    if (cell < 0 || cell >= K.rows) {
++                        __trap();
++                        return;
++                    }
++                    const auto p = reinterpret_cast<const half *>(K.data + size_t(cell)*K.pitch) + 4*i_lane;
++                    k_reg_f[k] = make_float4(__half2float(p[0]), __half2float(p[1]),
++                                             __half2float(p[2]), __half2float(p[3]));
++#endif
++                } else {
++                    const float4 * k_base = (const float4 *) ((const char *) K + i_kv*nbk2 + i_stream*nbk3);
++                    k_reg_f[k] = k_base[i_lane];
++                }
+             } else {
+                 k_reg_f[k] = make_float4(0, 0, 0, 0);
+             }
+@@ -334,9 +361,9 @@ static __global__ void lightning_indexer_kernel_vec(
  }
  
  // one block scores a tile of K_VECS_PER_BLOCK keys against TOKENS_PER_BLOCK tokens: the keys are
@@ -34024,7 +34371,7 @@ index 62eb61cb64d046d389dd8fba52c4089ebafd0212..db71bf13ce683a56e6f2f76b6f26b85d
  template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K>
  static __global__ void lightning_indexer_kernel_tile(
          const float * Q, const char * K, const float * W, const half * M, float * dst,
-@@ -366,8 +369,10 @@ static __global__ void lightning_indexer_kernel_tile(
+@@ -366,8 +393,10 @@ static __global__ void lightning_indexer_kernel_tile(
      const int start_batch = blockIdx.y * TOKENS_PER_BLOCK;
      const int i_stream    = blockIdx.z;
  
@@ -34037,7 +34384,7 @@ index 62eb61cb64d046d389dd8fba52c4089ebafd0212..db71bf13ce683a56e6f2f76b6f26b85d
      __shared__ float2 q_shared[HEADS_PER_PASS][TOKENS_PER_BLOCK][N_EMBD_H2];
      __shared__ float w_shared[N_HEAD][TOKENS_PER_BLOCK];
  
-@@ -378,8 +383,8 @@ static __global__ void lightning_indexer_kernel_tile(
+@@ -378,8 +407,8 @@ static __global__ void lightning_indexer_kernel_tile(
          const int r  = i / (N_EMBD / 4);
          const int c4 = i % (N_EMBD / 4);
  
@@ -34048,7 +34395,7 @@ index 62eb61cb64d046d389dd8fba52c4089ebafd0212..db71bf13ce683a56e6f2f76b6f26b85d
          if (start_kv + r < n_kv) {
              const char * k_row = K + (start_kv + r)*nbk2 + i_stream*nbk3;
              if constexpr (TYPE_K == GGML_TYPE_F16) {
-@@ -393,8 +398,8 @@ static __global__ void lightning_indexer_kernel_tile(
+@@ -393,8 +422,8 @@ static __global__ void lightning_indexer_kernel_tile(
                      constexpr dequantize_V_t dequantize_k = get_dequantize_V<TYPE_K, float, 4>();
                      dequantize_k(k_row, &v, c4 * 4);
                  }
@@ -34059,7 +34406,7 @@ index 62eb61cb64d046d389dd8fba52c4089ebafd0212..db71bf13ce683a56e6f2f76b6f26b85d
              }
          }
  
-@@ -449,7 +454,12 @@ static __global__ void lightning_indexer_kernel_tile(
+@@ -449,7 +478,12 @@ static __global__ void lightning_indexer_kernel_tile(
              float2 k_val[KEYS_PER_THREAD];
  #pragma unroll
              for (int j = 0; j < KEYS_PER_THREAD; ++j) {
@@ -34073,7 +34420,7 @@ index 62eb61cb64d046d389dd8fba52c4089ebafd0212..db71bf13ce683a56e6f2f76b6f26b85d
              }
  #pragma unroll
              for (int h = 0; h < HEADS_PER_PASS; ++h) {
-@@ -492,6 +502,145 @@ static __global__ void lightning_indexer_kernel_tile(
+@@ -492,6 +526,145 @@ static __global__ void lightning_indexer_kernel_tile(
      }
  }
  
@@ -34219,15 +34566,72 @@ index 62eb61cb64d046d389dd8fba52c4089ebafd0212..db71bf13ce683a56e6f2f76b6f26b85d
  #define LIGHTNING_INDEXER_CASE(lightning_indexer_kernel, n_embd, n_head, K, type_K)         \
      if (K->type == (type_K)) {                                                              \
          lightning_indexer_kernel<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, n_embd, n_head, type_K> \
-@@ -508,6 +657,7 @@ static __global__ void lightning_indexer_kernel_tile(
+@@ -507,7 +680,64 @@ static __global__ void lightning_indexer_kernel_tile(
+         );                                                                                  \
      } else
  
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
++bool chonk_try_pool_indexer(ggml_backend_cuda_context & ctx, const ggml_tensor * gather, ggml_tensor * dst) {
++    using namespace chonk_slot14;
++    const auto k = gather->src[0];
++    const auto ids = gather->src[1];
++    const auto q = dst->src[0];
++    const auto v = dst->src[1];
++    const auto w = dst->src[2];
++    const auto mask = dst->src[3];
++    if (!target(ctx.device) || !k || k->op != GGML_OP_SET_ROWS || k->type != GGML_TYPE_F16 ||
++            !ids || ids->type != GGML_TYPE_I32 || !ggml_is_vector(ids) || !ggml_is_contiguous(ids) ||
++            !q || !v || !w || !mask || q->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 ||
++            dst->type != GGML_TYPE_F32 || mask->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F32 ||
++            gather->type != GGML_TYPE_F32 || v->src[0] != gather || v->data != gather->data) {
++        return false;
++    }
++    const int64_t c = ids->ne[0], r = q->ne[2];
++    if (c < 64 || c % 64 || c > INT32_MAX-63 || r < 1 || r > 65535 ||
++            k->ne[0] != 128 || k->ne[1] < 1 || k->ne[1] > INT32_MAX || !ggml_is_matrix(k) ||
++            k->nb[0] != 2 || k->nb[1] < 256 || k->nb[1] % 2 || k->nb[1] > SIZE_MAX/size_t(k->ne[1]) ||
++            q->ne[0] != 128 || q->ne[1] != 32 || q->ne[3] != 1 ||
++            v->ne[0] != 128 || v->ne[1] != 1 || v->ne[2] != c || v->ne[3] != 1 ||
++            w->ne[0] != 32 || w->ne[1] != r || !ggml_is_matrix(w) ||
++            mask->ne[0] != c || mask->ne[1] != r || !ggml_is_matrix(mask) ||
++            dst->ne[0] != c || dst->ne[1] != r || !ggml_is_matrix(dst) ||
++            !ggml_is_contiguous(q) || !ggml_is_contiguous(v) || !ggml_is_contiguous(w) ||
++            !ggml_is_contiguous(mask) || !ggml_is_contiguous(dst) ||
++            (uintptr_t(q->data) & 15) || ((uintptr_t(k->data) | uintptr_t(mask->data)) & 1) ||
++            ((uintptr_t(w->data) | uintptr_t(ids->data) | uintptr_t(dst->data)) & 3)) {
++        return false;
++    }
++    const auto buft = ggml_backend_cuda_buffer_type(ctx.device);
++    if (!local(k, buft) || !local(ids, buft) || !local(q, buft) || !local(w, buft) ||
++            !local(mask, buft) || !local(dst, buft)) {
++        return false;
++    }
++    static thread_local int cache[GGML_CUDA_MAX_DEVICES]{};
++    const auto fn = lightning_indexer_kernel_vec<8, 64, 128, 32, GGML_TYPE_F32, chonk_pool_keys>;
++    if (capacity(cache[ctx.device], ctx.device, ctx.stream(), reinterpret_cast<const void *>(fn), 256) < 2) {
++        return false;
++    }
++    chonk_timing::scope timer(chonk_timing::indexer, ctx.stream());
++    const chonk_pool_keys keys{static_cast<const char *>(k->data), static_cast<const int32_t *>(ids->data),
++                               k->ne[1], k->nb[1]};
++    const dim3 grid(unsigned(c/64), unsigned(r), 1);
++    fn<<<grid, dim3(32, 8), 0, ctx.stream()>>>(
++        static_cast<const float *>(q->data), keys, static_cast<const float *>(w->data),
++        static_cast<const half *>(mask->data), static_cast<float *>(dst->data), 1, r, c,
++        dst->nb[1], dst->nb[2], dst->nb[3], q->nb[1], q->nb[2], q->nb[3],
++        v->nb[1], v->nb[2], v->nb[3], w->nb[1], w->nb[2], w->nb[3],
++        mask->nb[1], mask->nb[2], mask->nb[3], mask->ne[3]);
++    CUDA_CHECK(cudaGetLastError());
++    return true;
++}
++#endif
++
  void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 +    chonk_timing::scope timer(chonk_timing::indexer, ctx.stream());
      const ggml_tensor * q = dst->src[0];
      const ggml_tensor * k = dst->src[1];
      const ggml_tensor * w = dst->src[2]; // weights
-@@ -671,22 +821,43 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor *
+@@ -671,22 +901,43 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor *
              GGML_ABORT("fatal error");
          }
      } else if (n_embd == 128 && n_head == 4 && n_batch >= LIGHTNING_INDEXER_TILE_TOKENS) {
@@ -35892,7 +36296,7 @@ index ee3de2a798f77c5dc59d27fc3e29800d81a5d255..840ce4203d90e6deca62e880ef41cd64
      if (J_best == 0) {
          return false;
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index 1c40c7e36e45268925d1f0db5ff9a6d73701cb9c..932bed1d933f55c6344dc9acb300b13cfc4671a2 100644
+index 1c40c7e36e45268925d1f0db5ff9a6d73701cb9c..efadbc24672cbee1b02895326bc900492dd63986 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
 @@ -1,3 +1,4 @@
@@ -36333,7 +36737,7 @@ index 1c40c7e36e45268925d1f0db5ff9a6d73701cb9c..932bed1d933f55c6344dc9acb300b13c
  
      ggml_cuda_pdl_lc();
  
-@@ -1314,157 +1563,1304 @@ static __global__ void mul_mat_vec_q_moe(
+@@ -1314,157 +1563,1308 @@ static __global__ void mul_mat_vec_q_moe(
      }
  }
  
@@ -37734,6 +38138,10 @@ index 1c40c7e36e45268925d1f0db5ff9a6d73701cb9c..932bed1d933f55c6344dc9acb300b13c
 +    return {small_k, !small_k && should_halve_iters()};
 +}
 +
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
++#include "chonk/mmvq-strip.cuh"
++#endif
++
 +template <ggml_type type, bool fast_mx = false>
 +static void mul_mat_vec_q_switch_ncols_dst(
 +        const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, void * dst,
@@ -37766,7 +38174,7 @@ index 1c40c7e36e45268925d1f0db5ff9a6d73701cb9c..932bed1d933f55c6344dc9acb300b13c
              stride_row_x, stride_col_y, stride_col_dst,
              stride_channel_x, stride_channel_y, stride_channel_dst,
              ncols_dst, ids_stride, warp_size, nchannels_dst, stream);
-@@ -1496,20 +2892,37 @@ static void mul_mat_vec_q_switch_ncols_dst(
+@@ -1496,20 +2896,37 @@ static void mul_mat_vec_q_switch_ncols_dst(
      };
  
      if (ncols_dst == 1) {
@@ -37810,7 +38218,7 @@ index 1c40c7e36e45268925d1f0db5ff9a6d73701cb9c..932bed1d933f55c6344dc9acb300b13c
          }
          return;
      }
-@@ -1591,7 +3004,10 @@ static void mul_mat_vec_q_switch_type(
+@@ -1591,7 +3008,10 @@ static void mul_mat_vec_q_switch_type(
                   nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
              break;
          case GGML_TYPE_MXFP4:
@@ -37822,7 +38230,7 @@ index 1c40c7e36e45268925d1f0db5ff9a6d73701cb9c..932bed1d933f55c6344dc9acb300b13c
                  (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, nrows_dst, stride_row_x, stride_col_y, stride_col_dst,
                   nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
                   nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
-@@ -1692,16 +3108,44 @@ static void mul_mat_vec_q_switch_type(
+@@ -1692,16 +3112,44 @@ static void mul_mat_vec_q_switch_type(
  }
  
  // [TAG_CONVERT_SCRATCH] the q8_1 rows of src1 for MMVQ: the ones its producer wrote, else src1 quantized into src1_q8_1
@@ -37876,7 +38284,7 @@ index 1c40c7e36e45268925d1f0db5ff9a6d73701cb9c..932bed1d933f55c6344dc9acb300b13c
  }
  
  // Grouped MMVQ is only used on NVIDIA GPUs, see ggml_cuda_mul_mat_vec_q_group_supported.
-@@ -1724,7 +3168,7 @@ static void mul_mat_vec_q_group_launch(
+@@ -1724,7 +3172,7 @@ static void mul_mat_vec_q_group_launch(
      const ggml_cuda_kernel_launch_params launch_params(block_nums, block_dims, 0, stream);
      // x, dst and their strides come from args, a group has no ids, fusion, channels or samples
      const uint3 one = init_fastdiv_values(1);
@@ -37885,7 +38293,7 @@ index 1c40c7e36e45268925d1f0db5ff9a6d73701cb9c..932bed1d933f55c6344dc9acb300b13c
          nullptr, vy, nullptr, ggml_cuda_mm_fusion_args_device{}, nullptr, GGML_TYPE_F32, (uint32_t) ncols_x, 0u, one, 0u, (uint32_t) stride_col_y, 0u,
          one, 0u, 0u, 0u, one, 0u, 0u, 0u, 0u, args);
  }
-@@ -1870,7 +3314,18 @@ void ggml_cuda_mul_mat_vec_q(
+@@ -1870,7 +3318,18 @@ void ggml_cuda_mul_mat_vec_q(
      GGML_ASSERT(        nb0        == ts_dst);
      GGML_ASSERT(!ids || ids->nb[0] == ggml_type_size(ids->type));
  
@@ -37905,7 +38313,7 @@ index 1c40c7e36e45268925d1f0db5ff9a6d73701cb9c..932bed1d933f55c6344dc9acb300b13c
  
      const int32_t *  ids_d = ids ? (const int32_t *)  ids->data : nullptr;
      void          *  dst_d =                           dst->data;
-@@ -1879,7 +3334,7 @@ void ggml_cuda_mul_mat_vec_q(
+@@ -1879,7 +3338,7 @@ void ggml_cuda_mul_mat_vec_q(
  
      if (fusion) {
          const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
@@ -37914,7 +38322,7 @@ index 1c40c7e36e45268925d1f0db5ff9a6d73701cb9c..932bed1d933f55c6344dc9acb300b13c
          GGML_ASSERT(  ids || dst->ne[1] == 1);
          // Scale fusion is only allowed for NVFP4 currently as the cost of checking this at run-time in the prologue is
          // non-negligible for some models such as gpt-oss-20b
-@@ -1889,17 +3344,26 @@ void ggml_cuda_mul_mat_vec_q(
+@@ -1889,17 +3348,26 @@ void ggml_cuda_mul_mat_vec_q(
              GGML_ASSERT(ids && fusion->gate && fusion->shared_gate && fusion->shared_dst);
              GGML_ASSERT(!fusion->x_bias && !fusion->gate_bias && !fusion->x_scale && !fusion->gate_scale);
              GGML_ASSERT(ne11 == 1 && ne03 == 1 && ne13 == 1);
@@ -37943,7 +38351,7 @@ index 1c40c7e36e45268925d1f0db5ff9a6d73701cb9c..932bed1d933f55c6344dc9acb300b13c
          }
  
          if (fusion->x_bias) {
-@@ -1950,7 +3414,7 @@ void ggml_cuda_mul_mat_vec_q(
+@@ -1950,7 +3418,7 @@ void ggml_cuda_mul_mat_vec_q(
  
      const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
      ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
@@ -37952,7 +38360,7 @@ index 1c40c7e36e45268925d1f0db5ff9a6d73701cb9c..932bed1d933f55c6344dc9acb300b13c
  
      const int64_t s01 = src0->nb[1] / ts_src0;
      const int64_t s11 = ne10_padded / QK8_1;
-@@ -1974,6 +3438,45 @@ void ggml_cuda_mul_mat_vec_q(
+@@ -1974,6 +3442,51 @@ void ggml_cuda_mul_mat_vec_q(
  
      const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
  
@@ -37993,6 +38401,12 @@ index 1c40c7e36e45268925d1f0db5ff9a6d73701cb9c..932bed1d933f55c6344dc9acb300b13c
 +        extern bool chonk_iq_mmvq(const ggml_tensor *, const ggml_tensor *, const ggml_tensor *,
 +                                  const void *, ggml_tensor *, int, cudaStream_t);
 +        if (chonk_iq_mmvq(src0, src1, ids, src1_q8_1_d, dst, int(s11), stream)) return;
++    }
++#endif
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
++    if (ids && !fusion && !fusion_local.moe_compact_entries &&
++            chonk_slot14::try_strip(ctx, src0, src1, ids, src1_q8_1_d, dst, s11)) {
++        return;
 +    }
 +#endif
      mul_mat_vec_q_switch_type(
@@ -41796,10 +42210,10 @@ index 0000000000000000000000000000000000000000..810bb43eab3ac0f17bdce01cba5300d1
 +#endif
 diff --git a/src/chonk/chonk-env-registry.inc b/src/chonk/chonk-env-registry.inc
 new file mode 100644
-index 0000000000000000000000000000000000000000..fc6a119af5aebea9943fa01dd4d853e2b9ee8e47
+index 0000000000000000000000000000000000000000..3dcdde5bbab6605cb6c93853dbbad5d116e837c2
 --- /dev/null
 +++ b/src/chonk/chonk-env-registry.inc
-@@ -0,0 +1,423 @@
+@@ -0,0 +1,425 @@
 +#ifndef CHONK_ENV_ENTRY
 +#define CHONK_ENV_ENTRY(name, type, defval, bounds, owner, dead_end_ref)
 +#define CHONK_ENV_ENTRY_DEFINED_LOCALLY 1
@@ -41881,6 +42295,7 @@ index 0000000000000000000000000000000000000000..fc6a119af5aebea9943fa01dd4d853e2
 +CHONK_ENV_ENTRY("CHONK_DFLY2_CONF_THRESH", "float", "0.0", "0.0..1.0", "speculative", "NONE")
 +CHONK_ENV_ENTRY("CHONK_DRAFT_COST_ROW", "float", "0.12", "0.0..4.0", "speculative", "NONE")
 +CHONK_ENV_ENTRY("CHONK_DRAFT_COST_STEP", "float", "0.04", "0.0..4.0", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_CSA_INDIRECT", "bool", "0", "0..1", "cuda", "NONE")
 +CHONK_ENV_ENTRY("CHONK_DSA_RADIX_TOPK", "bool", "1", "0..1", "cuda", "NONE")
 +CHONK_ENV_ENTRY("CHONK_DSA_RADIX_TOPK_2PASS", "bool", "0", "0..1", "cuda", "NONE")
 +CHONK_ENV_ENTRY("CHONK_DUALBANK_ENABLE", "bool", "0", "0..1", "engine", "NONE")
@@ -41955,6 +42370,7 @@ index 0000000000000000000000000000000000000000..fc6a119af5aebea9943fa01dd4d853e2
 +CHONK_ENV_ENTRY("CHONK_MMQ_FEW_AUTO", "bool", "0", "0..1", "turbo", "NONE")
 +CHONK_ENV_ENTRY("CHONK_MMQ_FEW_IQ", "bool", "0", "0..1", "turbo", "NONE")
 +CHONK_ENV_ENTRY("CHONK_MMQ_FEW_MMID_MIN", "int", "-1", "-1..64", "turbo", "NONE")
++CHONK_ENV_ENTRY("CHONK_MMVQ_STRIP", "bool", "0", "0..1", "cuda", "NONE")
 +CHONK_ENV_ENTRY("CHONK_MM_SMALL_K", "bool", "0", "0..1", "cuda", "DE-018")
 +CHONK_ENV_ENTRY("CHONK_MODELS_DIR", "path", "", "free", "launcher", "NONE")
 +CHONK_ENV_ENTRY("CHONK_MOE_CORE_SET", "path", "", "free", "engine", "NONE")
@@ -89122,16 +89538,18 @@ index d8cd441a55838e9b5b53ecf23a0f2be901787504..85665f7cf196fa23609c8e6802a77eaa
                           int32_t   n_vocab,
                           int32_t   n_logit_bias,
 diff --git a/src/models/bailingmoe3.cpp b/src/models/bailingmoe3.cpp
-index 38baabc54109736cb46531fcaa1d0823f66c2bc8..f643fd64e181e38beee356175941192bdd380faa 100644
+index 38baabc54109736cb46531fcaa1d0823f66c2bc8..6f070ded7ed82b2b3316ccdb034a645d6b8fdfe1 100644
 --- a/src/models/bailingmoe3.cpp
 +++ b/src/models/bailingmoe3.cpp
-@@ -1,10 +1,158 @@
+@@ -1,10 +1,160 @@
  #include "models.h"
 +#include "llama-memory-hybrid-idx.h"
  #include "llama-memory-recurrent.h"
  
  #include <algorithm>
 +#include <cmath>
++#include <cstdlib>
++#include <cstring>
 +#include <stdexcept>
 +
 +namespace {
@@ -89284,7 +89702,7 @@ index 38baabc54109736cb46531fcaa1d0823f66c2bc8..f643fd64e181e38beee356175941192b
      ml.get_key(LLM_KV_ATTENTION_KEY_LENGTH_MLA,         hparams.n_embd_head_k_mla_impl);
      ml.get_key(LLM_KV_ATTENTION_VALUE_LENGTH_MLA,       hparams.n_embd_head_v_mla_impl);
      ml.get_key(LLM_KV_ATTENTION_KV_LORA_RANK,           hparams.n_lora_kv);
-@@ -37,6 +185,31 @@ void llama_model_bailingmoe3::load_arch_hparams(llama_model_loader & ml) {
+@@ -37,6 +187,31 @@ void llama_model_bailingmoe3::load_arch_hparams(llama_model_loader & ml) {
          hparams.is_recr_impl[il] = hparams.n_head_kv(il) == 0;
      }
  
@@ -89316,7 +89734,7 @@ index 38baabc54109736cb46531fcaa1d0823f66c2bc8..f643fd64e181e38beee356175941192b
      switch (hparams.n_layer()) {
          case 24: type = hparams.n_embd == 1536 && hparams.n_expert == 128 ? LLM_TYPE_7_9B_A1_3B : LLM_TYPE_UNKNOWN; break;
          case 42: type = hparams.n_embd == 2560 && hparams.n_expert == 512 ? LLM_TYPE_124B_A5_1B : LLM_TYPE_UNKNOWN; break;
-@@ -100,6 +273,20 @@ void llama_model_bailingmoe3::load_arch_tensors(llama_model_loader & ml) {
+@@ -100,6 +275,20 @@ void llama_model_bailingmoe3::load_arch_tensors(llama_model_loader & ml) {
              layer.wv_b = create_tensor(tn(LLM_TENSOR_ATTN_V_B, "weight", il), { kv_lora_rank, v_head_dim, n_head }, trunk_flags);
              layer.wqkv_gate = create_tensor(tn(LLM_TENSOR_ATTN_GATE, "weight", il), { n_embd, n_head }, trunk_flags);
              layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", il), { n_head * v_head_dim, n_embd }, trunk_flags);
@@ -89337,7 +89755,7 @@ index 38baabc54109736cb46531fcaa1d0823f66c2bc8..f643fd64e181e38beee356175941192b
          }
  
          layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", il), { n_embd }, trunk_flags);
-@@ -156,13 +343,51 @@ void llama_model_bailingmoe3::load_arch_tensors(llama_model_loader & ml) {
+@@ -156,13 +345,51 @@ void llama_model_bailingmoe3::load_arch_tensors(llama_model_loader & ml) {
  llama_memory_i * llama_model_bailingmoe3::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
      // the dense MTP head uses a plain attention KV cache instead of the hybrid memory
      if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
@@ -89390,7 +89808,7 @@ index 38baabc54109736cb46531fcaa1d0823f66c2bc8..f643fd64e181e38beee356175941192b
  }
  
  std::unique_ptr<llm_graph_context> llama_model_bailingmoe3::build_arch_graph(const llm_graph_params & params) const {
-@@ -213,11 +438,25 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
+@@ -213,11 +440,25 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
  
      auto * inp = build_inp_mem_hybrid_k();
      auto * inp_rs = inp->get_recr();
@@ -89416,7 +89834,7 @@ index 38baabc54109736cb46531fcaa1d0823f66c2bc8..f643fd64e181e38beee356175941192b
      const int64_t n_head = hparams.n_head();
      const int64_t head_dim = hparams.n_embd_head_kda;
      const int64_t d_inner = n_head * head_dim;
-@@ -289,13 +528,14 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
+@@ -289,13 +530,14 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
              cb(cur, "kda_out", il);
          } else {
              ggml_tensor * attn_input = cur;
@@ -89436,7 +89854,7 @@ index 38baabc54109736cb46531fcaa1d0823f66c2bc8..f643fd64e181e38beee356175941192b
                  cb(q_all, "q_b", il);
              } else {
                  q_all = build_lora_mm(layer.wq, cur);
-@@ -316,6 +556,10 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
+@@ -316,6 +558,10 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
                      ggml_row_size(kv_all->type, kv_lora_rank + qk_rope_head_dim),
                      ggml_row_size(kv_all->type, kv_lora_rank));
  
@@ -89447,7 +89865,7 @@ index 38baabc54109736cb46531fcaa1d0823f66c2bc8..f643fd64e181e38beee356175941192b
              q_pe = build_rope(q_pe, inp_pos, il);
              k_pe = build_rope(k_pe, inp_pos, il);
              kv = build_norm(kv, layer.attn_kv_a_norm, nullptr, LLM_NORM_RMS, il);
-@@ -328,8 +572,148 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
+@@ -328,8 +574,160 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
              kv = ggml_reshape_3d(ctx0, kv, kv_lora_rank, 1, n_tokens);
              ggml_tensor * k = ggml_concat(ctx0, kv, k_pe, 0);
  
@@ -89493,14 +89911,22 @@ index 38baabc54109736cb46531fcaa1d0823f66c2bc8..f643fd64e181e38beee356175941192b
 +                pooled_new = ggml_reshape_2d(ctx0, pooled_new, n_idx_dim, n_new);
 +                cb(pooled_new, "indexer_pool_k_new", il);
 +
-+                ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
++                auto pool_write = kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep);
++                ggml_build_forward_expand(gf, pool_write);
 +
 +                if (!inp_kpool->sparse_active) {
 +                    cur = build_attn(inp_attn, nullptr, nullptr,
 +                            q, k, kv, nullptr, nullptr, layer.wv_b, kq_scale, il);
 +                } else {
 +                    const int64_t n_pool = inp_kpool->pool_cells->ne[0];
-+                    ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
++                    static const bool indirect = [] {
++                        const char * s = std::getenv("CHONK_CSA_INDIRECT");
++                        return s && std::strcmp(s, "1") == 0;
++                    }();
++                    const bool use_pool = indirect && n_idx_dim == 128 && n_idx_head == 32 &&
++                        pool_write->type == GGML_TYPE_F16 && n_pool % 64 == 0 && n_tokens <= 65535;
++                    ggml_tensor * pooled = use_pool ? ggml_get_rows(ctx0, pool_write, inp_kpool->pool_cells)
++                                                    : kpool_cache.gather_pooled(inp_kpool->pool_cells);
 +                    pooled = ggml_reshape_3d(ctx0, pooled, n_idx_dim, 1, n_pool);
 +                    cb(pooled, "indexer_pool_k", il);
 +
@@ -89512,6 +89938,10 @@ index 38baabc54109736cb46531fcaa1d0823f66c2bc8..f643fd64e181e38beee356175941192b
 +                    ggml_tensor * weights = build_lora_mm(layer.indexer_proj, attn_input);
 +                    cb(weights, "indexer_weights", il);
 +
++                    if (use_pool) {
++                        ggml_build_forward_expand(gf, iq);
++                        ggml_build_forward_expand(gf, weights);
++                    }
 +                    ggml_tensor * score = ggml_lightning_indexer(ctx0, iq, pooled, weights, inp_kpool->pool_mask);
 +                    cb(score, "indexer_score", il);
 +
@@ -89598,7 +90028,7 @@ index 38baabc54109736cb46531fcaa1d0823f66c2bc8..f643fd64e181e38beee356175941192b
  
              ggml_tensor * attn_gate = build_lora_mm(layer.wqkv_gate, attn_input);
              attn_gate = ggml_sigmoid(ctx0, ggml_reshape_3d(ctx0, attn_gate, 1, n_head, n_tokens));
-@@ -339,7 +723,7 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
+@@ -339,7 +737,7 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
              cb(cur, "mla_out", il);
          }
  
@@ -89607,7 +90037,7 @@ index 38baabc54109736cb46531fcaa1d0823f66c2bc8..f643fd64e181e38beee356175941192b
              cur = ggml_get_rows(ctx0, cur, inp_out_ids);
              inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
          }
-@@ -380,7 +764,17 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
+@@ -380,7 +778,17 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
          inpL = cur;
      }
  
