@@ -419,7 +419,8 @@
     "test-chonk-host-reservation",
     "test-chonk-nvme-pipeline",
     "test-chonk-prefill-tier",
-    "test-chonk-prefetch-credit"
+    "test-chonk-prefetch-credit",
+    "test-chonk-spec-union"
   ],
   "build_targets": [
     "test-chonk-prefill",
@@ -467,7 +468,8 @@
     "test-chonk-host-reservation",
     "test-chonk-nvme-pipeline",
     "test-chonk-prefill-tier",
-    "test-chonk-prefetch-credit"
+    "test-chonk-prefetch-credit",
+    "test-chonk-spec-union"
   ],
   "slots": [
     {
@@ -673,6 +675,44 @@
       ],
       "flags": [
         "CHONK_PREDICTIVE_BUDGET"
+      ],
+      "required_receipts": []
+    },
+    {
+      "slot": "12",
+      "milestone": "v3.0",
+      "max_upstream_files": 3,
+      "max_upstream_add": 113,
+      "max_upstream_del": 32,
+      "allowed_upstream_paths": [
+        "common/speculative.h",
+        "common/speculative.cpp",
+        "tools/server/server-context.cpp"
+      ],
+      "upstream_file_budgets": {
+        "common/speculative.h": {
+          "add": 5,
+          "del": 0
+        },
+        "common/speculative.cpp": {
+          "add": 76,
+          "del": 26
+        },
+        "tools/server/server-context.cpp": {
+          "add": 32,
+          "del": 6
+        }
+      },
+      "added_engine_files": [
+        "common/chonk-spec-union.h",
+        "tests/chonk/test-chonk-spec-union.cpp"
+      ],
+      "running_added_count": 202,
+      "new_ctests": [
+        "test-chonk-spec-union"
+      ],
+      "flags": [
+        "CHONK_SPEC_UNION"
       ],
       "required_receipts": []
     }

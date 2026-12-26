@@ -800,10 +800,10 @@ index 159c828d284cdaa3c1dc948942bce1119a22c8a7..e451a5d51fc4c01c82d292a155e5bda4
  // used by arg and server
 diff --git a/common/chonk-draft-policy.h b/common/chonk-draft-policy.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..3a41ebf9c8eb98175415f5f5dfadf27d80c087c5
+index 0000000000000000000000000000000000000000..03f7a646d99253d7a1b5f2bae97325b149a7c83b
 --- /dev/null
 +++ b/common/chonk-draft-policy.h
-@@ -0,0 +1,501 @@
+@@ -0,0 +1,684 @@
 +#pragma once
 +
 +// S5 of chonk v3.0: one policy picks the draft source and the verify width of a round.
@@ -817,6 +817,7 @@ index 0000000000000000000000000000000000000000..3a41ebf9c8eb98175415f5f5dfadf27d
 +#include <cstddef>
 +#include <cstdint>
 +#include <cstdlib>
++#include <stdexcept>
 +#include <string>
 +#include <utility>
 +#include <vector>
@@ -1305,6 +1306,188 @@ index 0000000000000000000000000000000000000000..3a41ebf9c8eb98175415f5f5dfadf27d
 +void draft_policy_begin_request(common_speculative * spec, int32_t id_slot);
 +
 +} // namespace chonk
++
++namespace chonk_union {
++
++inline bool enabled() {
++    static const bool on = [] {
++        const char * s = std::getenv("CHONK_SPEC_UNION");
++        return s && s[0] == '1' && !s[1];
++    }();
++    return on;
++}
++
++struct Limits {
++    int d, v, minimum;
++};
++
++inline Limits bound(int request, int target, int trained, int floor, int draft_rows,
++                    int extra, int target_rows, int rollback, int verify_cap) {
++    if (extra < 0 || extra > 1 || draft_rows <= extra || target_rows <= 1 ||
++        floor < 0 || request <= 0 || target <= 0) return {};
++    const int d = (std::min)({6, request, trained, draft_rows-extra});
++    const int v = (std::min)({2, d, target, target_rows-1, rollback, verify_cap});
++    const int m = (std::max)(1, floor);
++    return v < m ? Limits{} : Limits{d,v,m};
++}
++
++inline int graph_cap(uint32_t limit) {
++    return int(limit ? (std::min)(limit,7u) : 7u);
++}
++
++struct Bid {
++    int d = 0, v = 0;
++};
++
++struct Slice {
++    uint64_t space, lifetime, lo, hi;
++    int tier;
++    bool operator<(const Slice & x) const {
++        if (tier != x.tier) return tier < x.tier;
++        if (space != x.space) return space < x.space;
++        if (lifetime != x.lifetime) return lifetime < x.lifetime;
++        return lo < x.lo;
++    }
++};
++
++inline std::array<uint64_t,2> union_bytes(std::vector<Slice> rows) {
++    std::sort(rows.begin(),rows.end());
++    std::array<uint64_t,2> bytes{};
++    Slice last{};
++    bool first = true;
++    for (auto x : rows) {
++        if (x.tier < 0 || x.tier > 1 || x.hi < x.lo) throw std::invalid_argument("slice");
++        if (!first && last.tier == x.tier && last.space == x.space && last.lifetime == x.lifetime) {
++            x.lo = (std::max)(x.lo,last.hi);
++            x.hi = (std::max)(x.hi,last.hi);
++        }
++        const auto size = x.hi-x.lo;
++        if (size > UINT64_MAX-bytes[x.tier]) throw std::overflow_error("union");
++        bytes[x.tier] += size;
++        first = false;
++        last = x;
++    }
++    return bytes;
++}
++
++struct Bin {
++    uint64_t rounds = 0, second = 0;
++    double outputs = 0, service = 0, host = 0, disk = 0;
++    bool ready(int v) const {
++        return rounds >= 32 && (v < 2 || second >= 32) && outputs > 0 && service > 0 && host >= 0 && disk >= 0 &&
++            std::isfinite(outputs+service+host+disk);
++    }
++    void add(int n, double seconds, uint64_t h, uint64_t b) {
++        if (n <= 0 || n > 3 || !std::isfinite(seconds) || seconds <= 0) return;
++        ++rounds;
++        second += n >= 2;
++        outputs += n;
++        service += seconds;
++        host += double(h);
++        disk += double(b);
++    }
++};
++
++struct History {
++    Bin joint[7][3]{};
++
++    void record(Bid shape, int n, double seconds, const std::vector<Slice> & trace) {
++        if (shape.d < 0 || shape.d > 6 || shape.v < 0 || shape.v > 2 || shape.v > shape.d ||
++            n > shape.v+1) throw std::invalid_argument("shape");
++        const auto b = union_bytes(trace);
++        joint[shape.d][shape.v].add(n,seconds,b[0],b[1]);
++    }
++
++    Bid choose(Limits cap, double max_h, double max_n, int fixed = 0) const {
++        if (!std::isfinite(max_h) || !std::isfinite(max_n) || max_h < 0 || max_n < 0 ||
++            cap.v < 1 || cap.v > 2 || cap.d < cap.v || cap.d > 6 ||
++            cap.minimum < 1 || cap.minimum > cap.v || fixed < 0 || fixed > cap.d ||
++            (fixed && fixed < cap.minimum)) return {};
++        const Bid incumbent{fixed ? fixed : cap.d, (std::min)(fixed ? fixed : cap.d, cap.v)};
++        const Bin & control = joint[incumbent.d][incumbent.v];
++        if (!control.ready(incumbent.v)) return incumbent;
++        Bid best{fixed,0};
++        double rate = 0, bytes = 0;
++        for (int d = fixed; d <= (fixed ? fixed : cap.d); ++d) {
++            for (int v = 0; v <= (std::min)(d,cap.v); ++v) {
++                if ((v && v < cap.minimum) || (!v && !fixed && d)) continue;
++                const auto & b = joint[d][v];
++                if (!b.ready(v)) continue;
++                const double h = b.host/b.outputs, n = b.disk/b.outputs;
++                if (v && ((max_h > 0 && h > max_h) || (max_n > 0 && n > max_n) ||
++                    h > control.host/control.outputs || n > control.disk/control.outputs)) continue;
++                const double r = b.outputs/b.service;
++                if (r > rate || (r == rate && (h+n < bytes ||
++                    (h+n == bytes && (v < best.v || (v == best.v && d < best.d)))))) {
++                    best = {d,v};
++                    rate = r;
++                    bytes = h+n;
++                }
++            }
++        }
++        return best;
++    }
++};
++
++inline bool point_accept(int32_t proposal, int32_t target_sample) {
++    return proposal == target_sample;
++}
++
++struct Decision {
++    size_t id;
++    bool accepted;
++};
++
++template<class Uniform>
++Decision reject(const std::vector<uint64_t> & p, const std::vector<uint64_t> & q,
++                size_t y, Uniform && uniform) {
++    if (p.size() != q.size() || y >= p.size() || !q[y]) throw std::invalid_argument("proposal");
++    uint64_t a = 0, b = 0, z = 0;
++    for (size_t i = 0; i < p.size(); ++i) {
++        if (UINT64_MAX-a < p[i] || UINT64_MAX-b < q[i]) throw std::overflow_error("mass");
++        a += p[i];
++        b += q[i];
++        if (p[i] > q[i]) z += p[i]-q[i];
++    }
++    if (a != b) throw std::invalid_argument("common denominator");
++    const auto draw = [&](uint64_t n) {
++        const uint64_t u = uniform(n);
++        if (u >= n) throw std::out_of_range("uniform");
++        return u;
++    };
++    if (p[y] >= q[y] || draw(q[y]) < p[y]) return {y,true};
++    uint64_t u = draw(z);
++    for (size_t i = 0; i < p.size(); ++i) {
++        if (p[i] <= q[i]) continue;
++        if (u < p[i]-q[i]) return {i,false};
++        u -= p[i]-q[i];
++    }
++    throw std::logic_error("residual");
++}
++
++template<class Trial, class Restore, class Serial, class Abort, class Commit>
++std::vector<int32_t> transact(const std::vector<int32_t> & draft, Trial trial, Restore restore,
++                              Serial serial, Abort abort_round, Commit commit) {
++    if (draft.empty() || draft.size() > 2) throw std::invalid_argument("verify width");
++    std::vector<int32_t> out;
++    out.reserve(1+draft.size());
++    try {
++        trial();
++        restore();
++        for (size_t i = 0; i <= draft.size(); ++i) {
++            const auto chosen = serial(i);
++            out.push_back(chosen.first);
++            if (chosen.second || i == draft.size() || !point_accept(draft[i],chosen.first)) break;
++        }
++        commit(out);
++        return out;
++    } catch (...) {
++        abort_round();
++        throw;
++    }
++}
++
++}
 diff --git a/common/chonk-fit.h b/common/chonk-fit.h
 new file mode 100644
 index 0000000000000000000000000000000000000000..b5f018b012d8b1905c011efd0010c5f57da12a16
@@ -2417,6 +2600,251 @@ index 0000000000000000000000000000000000000000..8068d9fa0c9c5324c8fb3ecd7a7ff993
 +}
 +
 +} // namespace server_chonk
+diff --git a/common/chonk-spec-union.h b/common/chonk-spec-union.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..4a7a6aac36e82ecdd853c4cc0dea20bce6ee2659
+--- /dev/null
++++ b/common/chonk-spec-union.h
+@@ -0,0 +1,239 @@
++#pragma once
++
++#include "chonk-draft-policy.h"
++#include "speculative.h"
++#include "sampling.h"
++#include "chonk-sampling.h"
++#include "../src/chonk/chonk-ext.h"
++#include "../src/llama-ext.h"
++
++#include <cstring>
++#include <limits>
++
++namespace chonk_union {
++
++inline void require(bool ok) {
++    if (!ok) throw std::runtime_error("invalid bounded verification transaction");
++}
++
++inline bool strict_routes() {
++    for (const char * name : {"CHONK_FAST_PSR", "CHONK_COPRUNE", "LLAMA_MOE_RANDOM_ROUTING",
++            "LLAMA_CHONK_CPU_COLD_ALLOW_APPROX", "LLAMA_CHONK_ROUTE_BIAS", "CHONK_SUFFIX_COPY_LOCK",
++            "LLAMA_CHONK_COLD_PRUNE_TAU", "LLAMA_CHONK_SOFT_TOPK_TAU", "LLAMA_CHONK_COLD_FMT",
++            "CHONK_NVME_SHADOW_PREFETCH", "CHONK_FATE_PREFETCH", "LLAMA_CHONK_MOE_PREFETCH",
++            "LLAMA_NEMOCHONK_MOE_PREFETCH", "CHONK_SPEC_SHAPE_STABLE", "CHONK_LM_HEAD_2BIT_SCREEN", "CHONK_FAST_ALLOW_UNVERIFIED_ROUTER"}) {
++        const char * s = std::getenv(name);
++        if (s && std::strcmp(s, "0")) return false;
++    }
++    return !std::getenv("CHONK_COLD_POLICY") && !llama_chonk_spmoe_enabled();
++}
++
++template<class Slot>
++bool eligible(const Slot & s, const common_params & base) {
++    const auto & p = s.task->params;
++    return base.speculative.draft.n_min >= 0 && base.speculative.draft.n_min <= 2 &&
++        base.n_parallel == 1 && s.id == 0 && s.ctx_dft && !base.speculative.chonk_tree &&
++        std::isfinite(base.moe_cache_bias) && base.moe_cache_bias <= 0 && base.moe_cache_cpu_share == 0 && !s.spec_is_replay &&
++        !s.prompt.tokens.has_mtmd && !s.audio_stream && s.inp_embd.empty() && s.lora.empty() &&
++        !s.tgt_argmax && s.smpl && !p.sampling.backend_sampling && !p.sampling.n_probs &&
++        p.sampling.temp == 0 && common_sampler_is_argmax(s.smpl.get()) &&
++        common_grammar_value(p.sampling.grammar).empty() && p.sampling.reasoning_budget_tokens < 0 &&
++        p.antiprompt.empty() && p.n_indent <= 0 && p.t_max_predict_ms <= 0 && s.has_budget() &&
++        s.prompt.tokens.pos_next() == s.prompt.n_tokens() && !s.task->is_parent() && !s.task->is_child() &&
++        !llama_moe_route_get_stats(s.ctx_tgt,0).enabled && strict_routes();
++}
++
++struct Image {
++    llama_context * ctx;
++    std::vector<uint8_t> data;
++    llama_pos end;
++    explicit Image(llama_context * c) : ctx(c) {
++        llama_synchronize(ctx);
++        end = llama_memory_seq_pos_max(llama_get_memory(ctx),0);
++        data.resize(llama_state_seq_get_size(ctx,0));
++        require(!data.empty() && llama_state_seq_get_data(ctx,data.data(),data.size(),0) == data.size());
++    }
++    void load() const {
++        llama_synchronize(ctx);
++        require(llama_state_seq_set_data(ctx,data.data(),data.size(),0) == data.size());
++        llama_synchronize(ctx);
++        require(llama_memory_seq_pos_max(llama_get_memory(ctx),0) == end);
++    }
++};
++
++inline int room(llama_context * c, int32_t pos) {
++    const int64_t left = int64_t(llama_n_ctx_seq(c))-pos;
++    return int((std::min)({left, int64_t(llama_n_batch(c)), int64_t(llama_n_ubatch(c)),
++                          int64_t(graph_cap(llama_moe_cache_graph_limit(c))), int64_t(7)}));
++}
++
++void calibrate(common_speculative * spec, const History & table);
++
++struct Round {
++    History past;
++    Bid bid;
++    llama_chonk_moe_counters before{};
++    int64_t start = 0;
++    bool active = false, blocked = false, frozen = false;
++
++    template<class Head, class Params>
++    void propose(Head & head, Params & params) {
++        auto & dp = params.front();
++        auto & ids = *dp.result;
++        auto * t = head.params.ctx_tgt;
++        auto * f = head.params.ctx_dft;
++        require(!active);
++        head.round = {};
++        if (blocked || !head.policy || !head.policy->footprint_enabled() || dp.pos0 <= 0 ||
++            !llama_get_memory(t) || !llama_get_memory(f) || llama_get_memory(t) == llama_get_memory(f) ||
++            !head.policy->footprint_config().hopt_split || dp.grammar || dp.result_q ||
++            llama_memory_seq_pos_max(llama_get_memory(t),0) != dp.pos0-1 ||
++            llama_memory_seq_pos_max(llama_get_memory(f),0) != dp.pos0-1) return;
++        const auto & cfg = head.policy->footprint_config();
++        const int k = head.policy->footprint_clamped() ? (std::min)(cfg.k_verify_cold,cfg.clamp_mtp) : cfg.k_verify_cold;
++        const int rs = (llama_model_is_hybrid(llama_get_model(t)) || llama_model_is_recurrent(llama_get_model(t)))
++            ? int((std::min)(2u,llama_n_rs_seq(t))) : 2;
++        auto caps = bound(dp.forecast_room,dp.n_max,head.draft_limit(head.n_max),
++                (std::max)(cfg.k_verify_min,head.params.n_min),room(f,dp.pos0),
++                int(!head.sample_from_anchor),room(t,dp.pos0),rs,k);
++        if (!caps.v || llama_chonk_warn_swa_rollback(t,caps.v)) return;
++        llama_synchronize(t);
++        llama_synchronize(f);
++        const int vocab_size = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(t)));
++        if (vocab_size <= 0 || size_t(vocab_size) > (size_t(16)<<20)/size_t(caps.v+1)/sizeof(float)) return;
++        const auto bytes_t = llama_state_seq_get_size(t,0);
++        const auto bytes_f = llama_state_seq_get_size(f,0);
++        constexpr size_t budget = size_t(64) << 20;
++        if (!bytes_t || !bytes_f || bytes_t > budget || bytes_f > budget-bytes_t) return;
++        start = ggml_time_us();
++        before = llama_chonk_get_moe_counters(t);
++        if (!before.valid || !before.n_layers || before.psr_replaced || before.coprune_pruned ||
++                llama_chonk_get_runtime_status(t).prefetch) return;
++        active = true;
++        bid = past.choose(caps,cfg.h2d_bpt_budget_bytes,cfg.nvme_bpt_budget_bytes);
++        if (!bid.v) return;
++        Image saved(f);
++        dp.forecast_room = bid.d;
++        try {
++            ++head.n_call_draft;
++            head.draft(params);
++        } catch (...) {
++            saved.load();
++            throw;
++        }
++        saved.load();
++        require(int(ids.size()) <= bid.d);
++        const auto * vocab = llama_model_get_vocab(llama_get_model(t));
++        for (size_t i = 0; i < ids.size(); ++i) {
++            if (ids[i] < 0 || ids[i] >= llama_vocab_n_tokens(vocab) || llama_vocab_is_eog(vocab,ids[i])) {
++                ids.resize(i);
++                break;
++            }
++        }
++        caps.v = (std::min)(bid.v,int(ids.size()));
++        bid.v = past.choose(caps,cfg.h2d_bpt_budget_bytes,cfg.nvme_bpt_budget_bytes,bid.d).v;
++        ids.resize(size_t(bid.v));
++        head.round = {chonk::DraftSource::dspark,bid.v,bid.v+1,bid.d};
++    }
++
++    template<class Head>
++    llama_tokens verify(Head & head, common_batch & rows, common_sampler_ptr & sampler,
++                        const common_speculative_draft_params & dp) {
++        auto * t = head.params.ctx_tgt;
++        auto * f = head.params.ctx_dft;
++        const auto & ids = *dp.result;
++        require(active && bid.v > 0 && bid.v == int(ids.size()) && rows.size() == bid.v+1 &&
++                rows.size() <= 3 && rows.has_token() && !rows.has_embd() && sampler);
++        for (int i = 0; i < rows.size(); ++i) {
++            const auto & x = rows.tokens[i];
++            require(x.id == (i ? ids[i-1] : dp.id_last) && x.pos[0] == int64_t(dp.pos0)+i &&
++                    x.seq_id == 0 && x.seq_ids_extra.empty() && x.output);
++        }
++        const auto * vocab = llama_model_get_vocab(llama_get_model(t));
++        const int n = llama_vocab_n_tokens(vocab);
++        require(n > 0 && size_t(n) <= (size_t(16)<<20)/size_t(rows.size())/sizeof(float));
++        std::vector<float> logits(size_t(n)*rows.size());
++        Image target(t), draft(f);
++        auto positions = head.ctx_pos;
++        auto features = head.ctx_embd;
++        common_sampler_ptr staged(common_sampler_clone(sampler.get()));
++        require(bool(staged));
++        common_batch row(t);
++        auto trial = [&] {
++            require(llama_process(t,LLAMA_PROCESS_TYPE_DECODE,rows.get()) == 0);
++            llama_synchronize(t);
++            for (int i = 0; i < rows.size(); ++i) {
++                const float * p = llama_get_logits_ith(t,i);
++                require(p != nullptr);
++                std::memcpy(logits.data()+size_t(i)*n,p,size_t(n)*sizeof(float));
++            }
++        };
++        auto serial = [&](size_t i) {
++            const auto & x = rows.tokens[i];
++            row.clear();
++            row.add(x.id,x.pos[0],0,true);
++            require(llama_process(t,LLAMA_PROCESS_TYPE_DECODE,row.get()) == 0);
++            llama_synchronize(t);
++            const float * p = llama_get_logits_ith(t,0);
++            require(p && std::all_of(p,p+n,[](float v) { return std::isfinite(v); }));
++            if (std::memcmp(logits.data()+i*n,p,size_t(n)*sizeof(float))) blocked = true;
++            const auto y = common_sampler_sample(staged.get(),t,0);
++            require(y >= 0 && y < n);
++            common_sampler_accept(staged.get(),y,true);
++            require(head.process(row));
++            llama_synchronize(f);
++            return std::make_pair(y,llama_vocab_is_eog(vocab,y));
++        };
++        auto abort_round = [&] {
++            active = false;
++            blocked = true;
++            llama_synchronize(f);
++            head.ctx_pos.swap(positions);
++            head.ctx_embd.swap(features);
++            try { target.load(); } catch (...) { draft.load(); throw; }
++            draft.load();
++        };
++        auto commit = [&](const llama_tokens & out) {
++            const auto last = int64_t(dp.pos0)+int(out.size())-1;
++            require(llama_memory_seq_pos_max(llama_get_memory(t),0) == last &&
++                    llama_memory_seq_pos_max(llama_get_memory(f),0) == last);
++            if (blocked) head.round = {};
++            sampler.swap(staged);
++        };
++        return transact(ids,trial,[&] { target.load(); },serial,abort_round,commit);
++    }
++
++    template<class Head>
++    void settle(Head & head, int emitted, int replay) {
++        if (!active) return;
++        active = false;
++        if (replay == 0) bid.v = 0;
++        llama_synchronize(head.params.ctx_dft);
++        const auto now = llama_chonk_get_moe_counters(head.params.ctx_tgt);
++        const auto us = ggml_time_us()-start;
++        if (!now.valid || now.n_layers != before.n_layers || now.hits < before.hits ||
++            now.vram_miss_h2d_host < before.vram_miss_h2d_host ||
++            now.vram_miss_h2d_carry < before.vram_miss_h2d_carry ||
++            now.vram_miss_nvme < before.vram_miss_nvme || now.nvme_bytes < before.nvme_bytes ||
++            now.h2d_bytes < before.h2d_bytes || now.psr_replaced != before.psr_replaced ||
++            now.coprune_pruned != before.coprune_pruned || us <= 0) {
++            blocked = true;
++            return;
++        }
++        if (emitted <= 0) return;
++        chonk::ExpertFootprint fp{};
++        fp.valid = true;
++        fp.delta_vram_hits = now.hits-before.hits;
++        fp.delta_miss_h2d_host = now.vram_miss_h2d_host-before.vram_miss_h2d_host;
++        fp.delta_miss_h2d_carry = now.vram_miss_h2d_carry-before.vram_miss_h2d_carry;
++        fp.delta_miss_nvme = now.vram_miss_nvme-before.vram_miss_nvme;
++        fp.delta_h2d_bytes = now.h2d_bytes-before.h2d_bytes;
++        fp.delta_nvme_bytes = now.nvme_bytes-before.nvme_bytes;
++        fp.emitted_tokens = emitted;
++        fp.verified_rows = bid.v+1+replay;
++        head.policy->observe_footprint(fp);
++        if (!blocked && !frozen) past.joint[bid.d][bid.v].add(emitted,double(us)*1e-6,fp.delta_h2d_bytes,fp.delta_nvme_bytes);
++    }
++};
++
++}
 diff --git a/common/chonk-suffix-patterns.h b/common/chonk-suffix-patterns.h
 new file mode 100644
 index 0000000000000000000000000000000000000000..83e912021f5a26253a5bf5bca3cb9fc1d9d2dfb8
@@ -4724,16 +5152,17 @@ index 078bfd984f424573199841633a7fb419ea5d5591..2bca2e291d2760209cc0e56e7199b71f
  
          result.push_back(id);
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f570bced23 100644
+index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..e2e7d4793c38e5c199083c46994dd3d150b2dc8a 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
-@@ -1,23 +1,36 @@
+@@ -1,23 +1,37 @@
  #include "speculative.h"
 +#include "../src/chonk/chonk-tree.h"
 +#include "../src/chonk/chonk-runtime.h"
 +#include "../src/chonk/dflash2-nemo.h"
 +#include "../src/chonk/suffix-anchor.h"
 +#include "chonk-draft-policy.h"
++#include "chonk-spec-union.h"
 +#include "chonk_suffix_hybrid.h"
 +#include "chonk-suffix-patterns.h"
 +#include "ggml-chonk-sm86-router.cuh"
@@ -4765,7 +5194,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
  #include <random>
  #include <cinttypes>
  
-@@ -79,6 +92,8 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
+@@ -79,6 +93,8 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
      {"draft-dspark",   COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK},
      {"draft-dflash2",  COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2},
      {"draft-lilicorr", COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR},
@@ -4774,7 +5203,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
      {"ngram-simple",   COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE},
      {"ngram-map-k",    COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K},
      {"ngram-map-k4v",  COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
-@@ -173,6 +188,27 @@ bool common_speculative_are_compatible(
+@@ -173,6 +189,27 @@ bool common_speculative_are_compatible(
  
  using common_speculative_draft_params_vec = std::vector<common_speculative_draft_params>;
  
@@ -4802,7 +5231,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
  // state of an implementation of speculative decoding
  //
  // each implementation has a unique type and a state that is implementation-specific
-@@ -189,8 +225,10 @@ struct common_speculative_impl {
+@@ -189,8 +226,10 @@ struct common_speculative_impl {
  
      size_t n_gen_drafts = 0; // number of times a draft or part was generated by this implementation.
      size_t n_acc_drafts = 0; // number of times a draft or part was accepted by the target model.
@@ -4815,7 +5244,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
  
      std::vector<size_t> n_acc_tokens_per_pos; // number of tokens accepted per draft position.
  
-@@ -201,6 +239,45 @@ struct common_speculative_impl {
+@@ -201,6 +240,45 @@ struct common_speculative_impl {
      int64_t t_draft_us  = 0; // total time spent in generating drafts in this implementation in microseconds.
      int64_t t_accept_us = 0; // total time spent in accumulation of this implementation in microseconds.
  
@@ -4861,7 +5290,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
      common_speculative_impl(common_speculative_type type, uint32_t n_seq, int32_t n_max) : type(type), n_seq(n_seq), n_max(n_max) {}
  
      virtual ~common_speculative_impl() = default;
-@@ -213,6 +290,14 @@ struct common_speculative_impl {
+@@ -213,6 +291,14 @@ struct common_speculative_impl {
  
      virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
  
@@ -4876,7 +5305,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
      // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
      virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
      virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
-@@ -494,7 +579,7 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
+@@ -494,7 +580,7 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
  // Deferred boundary (MTP doesn't have this issue):
  //   Within a single process() call with n_tokens, we can only write decoder KV for
  //   training pos 0..n_tokens-2. The last training pos (n_tokens-1) needs t_{n_tokens}
@@ -4885,7 +5314,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
  //   So the last training pos of each process() call is *deferred* to whichever next call has
  //   the missing token in hand:
  //     - multi-ubatch prefill: the next process()'s first token completes the pair
-@@ -503,10 +588,10 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
+@@ -503,10 +589,10 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
  //                              (target's freshest sample) to complete the pair
  //
  // Per-seq carry-over state:
@@ -4899,7 +5328,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
  //   verify_pos_first  llama_pos         consumed by accept() to recover the right
  //   verify_g_rows     int32_t           pending_g_last row for any n_accepted value.
  //
-@@ -542,8 +627,8 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
+@@ -542,8 +628,8 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
  
      // [per-seq] snapshot of the most recent process()'s encoder output
      std::vector<std::vector<float>> verify_g;         // [n_seq][n_rows * n_embd_dec]
@@ -4910,7 +5339,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
  
      // scratch buffer for concatenated target features [n_tokens, n_embd_enc]
      std::vector<float> features_buf;
-@@ -650,7 +735,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
+@@ -650,7 +736,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
          auto * ctx_dft = this->params.ctx_dft;
          const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
          if (pos_max < N - 2) {
@@ -4919,7 +5348,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
                      "Drafts may degrade.\n",
                      (int) pos_max, N - 2);
          }
-@@ -744,12 +829,12 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
+@@ -744,12 +830,12 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
          // (token[P+1], g_embd[P]). This shifts the token index "left by one" relative to g_embd.
          //
          // Per seq, in order:
@@ -4935,7 +5364,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
          //       update pending_g_last / pending_pos_last to the last row.
          batch.clear();
  
-@@ -760,7 +845,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
+@@ -760,7 +846,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
                  continue;
              }
  
@@ -4944,7 +5373,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
              // Fires iff all three preconditions hold:
              //   1) pending_pos_last >= 0
              //   2) pending_pos_last + 1 == pos[beg]
-@@ -1006,6 +1091,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
+@@ -1006,6 +1092,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
      int32_t     block_size    = 0;
      llama_token mask_token_id = 0;
  
@@ -4954,7 +5383,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
      // block-internal attention
      bool causal_attn = false;
  
-@@ -1074,6 +1162,16 @@ protected:
+@@ -1074,6 +1163,16 @@ protected:
  
          mask_token_id = llama_vocab_mask(llama_model_get_vocab(model_dft));
  
@@ -4971,7 +5400,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
          LOG_INF("%s: adding speculative implementation '%s'\n", __func__, common_speculative_type_to_str(type).c_str());
          LOG_INF("%s: - n_max=%d, n_min=%d, p_min=%.2f\n", __func__, this->params.n_max, this->params.n_min, this->params.p_min);
          LOG_INF("%s: - block_size=%d, mask_token_id=%d, n_extract=%u\n", __func__,
-@@ -1352,7 +1450,7 @@ public:
+@@ -1352,7 +1451,7 @@ public:
  
              const int32_t n = (int32_t) dp.pos0;
  
@@ -4980,7 +5409,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
              const int32_t n_block_tokens = n_draft + 1;
              i_block_beg[seq_id] = batch.size();
              n_block    [seq_id] = n_block_tokens;
-@@ -1419,6 +1517,8 @@ public:
+@@ -1419,6 +1518,8 @@ public:
      }
  };
  
@@ -4989,7 +5418,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
  // DSpark: a semi-autoregressive Markov head (+ Confidence head) on the block, anchor-first block layout
  struct common_speculative_impl_draft_dspark final : public common_speculative_impl_draft_dflash {
      // bonus anchor (SpecForge exports) when false: slot 0 is a bonus token, not a prediction slot
-@@ -1483,6 +1583,18 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
+@@ -1483,6 +1584,18 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
              /* .dev_features     = */ true,
              /* .nextn_masked     = */ !has_markov_context,
          });
@@ -5008,7 +5437,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
      }
  
  protected:
-@@ -1528,6 +1640,7 @@ public:
+@@ -1528,6 +1641,7 @@ public:
      void draft(common_speculative_draft_params_vec & dparams) override {
          auto & ctx_dft = params.ctx_dft;
  
@@ -5016,20 +5445,21 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
          batch.clear();
  
          // build one batch holding every drafting sequence's noise block into a single decode
-@@ -1562,7 +1675,7 @@ public:
+@@ -1562,7 +1676,7 @@ public:
  
              const int32_t n = (int32_t) dp.pos0;
  
 -            const int32_t n_draft = params.n_max;
-+            const int32_t n_draft = draft_limit(params.n_max);
++            const int32_t n_draft = dp.forecast_room > 0 ? dp.forecast_room : draft_limit(params.n_max);
              const int32_t n_block_tokens = n_draft + (sample_from_anchor ? 0 : 1);
  
              // all blocks share one decode: a block that does not fit in the draft context fails every sequence's draft
-@@ -1621,6 +1734,36 @@ public:
+@@ -1621,6 +1735,37 @@ public:
              // bonus-anchor drafts read the mask positions only, like DFlash
              const int32_t i_draft_beg = sample_from_anchor ? 0 : 1;
  
 +            auto finalize_draft = [&](float conf0) {
++                if (dp.forecast_room > 0) return;
 +                if (llama_chonk_spmoe_enabled() && n_seq == 1 && !result.empty()) {
 +                    for (size_t k = 0; k < result.size(); ++k) {
 +                        const llama_token prev_t = (k == 0) ? dp.id_last : result[k - 1];
@@ -5062,7 +5492,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
              if (sampled[seq_id]) {
                  // the tokens the graph drew, and the distribution q each one was drawn from
                  const float * draws = llama_get_embeddings_nextn(ctx_dft);
-@@ -1637,10 +1780,7 @@ public:
+@@ -1637,10 +1782,7 @@ public:
                      }
                      result.push_back((llama_token) row[0]);
                  }
@@ -5074,7 +5504,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
                  continue;
              } else if (has_markov_context) {
                  // greedy drafts: the tokens the graph drew (argmax), read from h_nextn
-@@ -1649,9 +1789,7 @@ public:
+@@ -1649,9 +1791,7 @@ public:
                  for (int32_t i = i_draft_beg; i < n_block_tokens; ++i) {
                      result.push_back((llama_token) draws[(size_t) (beg + i) * n_embd_dec]);
                  }
@@ -5085,7 +5515,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
                  continue;
              }
  
-@@ -1681,11 +1819,22 @@ public:
+@@ -1681,11 +1821,22 @@ public:
                  result.push_back(id);
              }
  
@@ -5111,7 +5541,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
  };
  
  // DFlash2: walks the lattice of the selector over the top-k candidates of the block
-@@ -1703,13 +1852,34 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+@@ -1703,13 +1854,34 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
          dflash2_rng.resize(n_seq);
          dflash2_seed.assign(n_seq, -1);
  
@@ -5147,7 +5577,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
      }
  
      void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
-@@ -1724,28 +1894,47 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+@@ -1724,28 +1896,47 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
      void draft(common_speculative_draft_params_vec & dparams) override {
          auto & ctx_dft = params.ctx_dft;
  
@@ -5200,7 +5630,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
                  batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, false);
              }
          }
-@@ -1767,8 +1956,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+@@ -1767,8 +1958,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
              }
              auto & dp = dparams[seq_id];
  
@@ -5211,7 +5641,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
  
              auto & result = *dp.result;
  
-@@ -1790,8 +1979,236 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+@@ -1790,8 +1981,236 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
              std::vector<float>   probs;
              std::vector<int32_t> sorted_idx;
  
@@ -5449,7 +5879,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
                  const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
                  const int32_t top_k = selector_top_k;
                  const float * scores = row + top_k + (size_t) predecessor * top_k;
-@@ -1840,14 +2257,19 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+@@ -1840,14 +2259,19 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                  result.push_back((llama_token) row[predecessor]);
              }
  
@@ -5475,7 +5905,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
  };
  
  // LiliCorr: walks the lattice of the scorer over the top-k candidates of the block, which reads the
-@@ -1983,6 +2405,38 @@ public:
+@@ -1983,6 +2407,38 @@ public:
      }
  };
  
@@ -5514,7 +5944,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
  struct common_speculative_impl_draft_mtp : public common_speculative_impl {
      common_params_speculative_draft params; // reuses the draft-model params slot (ctx_tgt/ctx_dft)
  
-@@ -1995,6 +2449,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -1995,6 +2451,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
      // backend sampler chain per seq, attached to ctx_dft
      std::vector<llama_sampler *> backend_chains;
  
@@ -5523,7 +5953,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
      int32_t n_embd = 0;
  
      // One MTP draft driver, three modes (set once in the ctor):
-@@ -2024,9 +2480,46 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2024,9 +2482,46 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
      // target h rows on the device (llama_set_embeddings_nextn_dev): the catch-up in process() reads row k - 1 of the last
      // target decode in place, and row n_batch_tgt + seq_id for the first token of seq_id, uploaded from pending_h
      // pending_h stays on the host: process() and accept() fetch it before the next target decode overwrites the rows
@@ -5573,7 +6003,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
  
      common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
          : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
-@@ -2064,8 +2557,130 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2064,8 +2559,130 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
  
          // offload draft sampling to the backend
          backend_chains.assign(n_seq, nullptr);
@@ -5704,7 +6134,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
                  llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
                  llama_sampler_chain_add(chain, llama_sampler_init_top_k(10));
  
-@@ -2092,7 +2707,29 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2092,7 +2709,29 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                  c.reserve((size_t) (this->params.n_max + 1) * n_embd);
              }
          }
@@ -5735,7 +6165,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
  
          pending_h.assign(n_seq, std::vector<float>(n_embd, 0.0f));
  
-@@ -2105,6 +2742,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2105,6 +2744,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
  
          n_batch_tgt = (int32_t) llama_n_batch(ctx_tgt);
          verify_row0.assign(n_seq, -1);
@@ -5746,7 +6176,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
  
          // shared memory and chained heads keep the host rows
          if (!is_mem_shared && !chain_heads) {
-@@ -2114,7 +2755,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2114,7 +2757,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                  llama_set_embeddings_nextn_dev(ctx_tgt, false);
              }
          }
@@ -5758,7 +6188,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
      }
  
      ~common_speculative_impl_draft_mtp() override {
-@@ -2138,6 +2782,19 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2138,6 +2784,19 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
      void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
          // reset here rather than per round, or two identical requests differ
          common_sampler_reset(smpls[seq_id].get());
@@ -5778,7 +6208,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
  
          const int32_t N = (int32_t) prompt.size();
          if (N <= 0) {
-@@ -2165,8 +2822,23 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2165,8 +2824,23 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
              return true;
          }
  
@@ -5802,7 +6232,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
          // remember the first and last batch index for each sequence
          std::fill(i_batch_beg.begin(), i_batch_beg.end(), -1);
          std::fill(i_batch_end.begin(), i_batch_end.end(), -1);
-@@ -2202,6 +2874,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2202,6 +2876,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                  for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                      if (i_batch_beg[seq_id] >= 0) {
                          llama_set_embeddings_nextn_rows(ctx_tgt, n_batch_tgt + seq_id, 1, pending_h[seq_id].data());
@@ -5812,7 +6242,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
                      }
                  }
              }
-@@ -2251,6 +2926,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2251,6 +2928,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                  }
  
                  const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
@@ -5823,7 +6253,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
                  if (rc != 0) {
                      SPC_ERR("llama_process(ctx_dft) head=%d failed rc=%d (pos=%d)\n",
                              head, (int) rc, (int) batch_in.tokens[0].pos[0]);
-@@ -2289,8 +2968,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2289,8 +2970,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
  
              if (dev_rows) {
                  // the rows stay on the device until the next target decode, only the pending row comes to the host
@@ -5840,7 +6270,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
                  continue;
              }
  
-@@ -2299,6 +2985,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2299,6 +2987,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
              for (int32_t i = 0; i < h_rows; ++i) {
                  const float * h = llama_get_embeddings_nextn_ith(ctx_tgt, h_offset + i);
                  std::memcpy(verify_h[seq_id].data() + (size_t) i * n_embd, h, row_bytes);
@@ -5850,7 +6280,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
              }
  
              std::memcpy(pending_h[seq_id].data(),
-@@ -2310,6 +2999,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2310,6 +3001,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
  
      void draft(common_speculative_draft_params_vec & dparams) override {
          auto & ctx_dft = params.ctx_dft;
@@ -5858,7 +6288,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
  
          batch.clear();
  
-@@ -2317,6 +3007,130 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2317,6 +3009,130 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
          int n_drafting = 0;
          std::vector<bool> drafting(n_seq);
  
@@ -5989,7 +6419,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
          for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
              auto & dp = dparams[seq_id];
  
-@@ -2324,8 +3138,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2324,8 +3140,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                  continue;
              }
  
@@ -6005,7 +6435,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
              // greedy drafting leaves no candidates behind, so the verifier falls back to sample-and-match
              if (!params.probabilistic) {
                  dp.result_q = nullptr;
-@@ -2342,7 +3163,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2342,7 +3165,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
              }
  
              const int32_t idx = batch.add(dp.id_last, dp.pos0, seq_id, true);
@@ -6018,7 +6448,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
  
              i_last[seq_id] = idx;
  
-@@ -2351,12 +3176,23 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2351,12 +3178,23 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
              }
          }
  
@@ -6043,7 +6473,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
              // draft region (the seq_rm lower bound is pos0, leaving the prompt KV intact)
              // and select head i so it rebuilds its own layer's KV there; decoding just the
              // latest token would leave its attention reading cells only another head wrote.
-@@ -2370,7 +3206,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2370,7 +3208,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                  llama_set_nextn_layer_offset(ctx_dft, i);
              }
  
@@ -6056,7 +6486,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
              if (ret != 0) {
                  SPC_ERR("llama_process[%d] returned %d\n", i, ret);
                  break;
-@@ -2388,45 +3228,124 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2388,45 +3230,124 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
  
                  auto * smpl = smpls[seq_id].get();
  
@@ -6200,7 +6630,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
                  if (chain_heads) {
                      // ref: https://github.com/ggml-org/llama.cpp/pull/24340#discussion_r3448031546
                      chain_h[seq_id].insert(chain_h[seq_id].end(), h_row, h_row + n_embd);
-@@ -2468,30 +3387,78 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2468,30 +3389,78 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                  continue;
              }
  
@@ -6281,7 +6711,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
          const size_t row_bytes = (size_t) n_embd * sizeof(float);
          std::memcpy(pending_h[seq_id].data(), verify_h[seq_id].data() + (size_t) i_h * n_embd, row_bytes);
      }
-@@ -2504,6 +3471,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2504,6 +3473,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
          const size_t row_bytes = (size_t) n_embd * sizeof(float);
          data.resize(row_bytes);
          std::memcpy(data.data(), pending_h[seq_id].data(), row_bytes);
@@ -6291,7 +6721,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
          return true;
      }
  
-@@ -2516,7 +3486,31 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2516,7 +3488,31 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
          if (data.size() != row_bytes) {
              return;
          }
@@ -6323,7 +6753,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
      }
  };
  
-@@ -2526,6 +3520,10 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
+@@ -2526,6 +3522,10 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
  
      // shared across all sequences
      common_ngram_simple_config config;
@@ -6334,7 +6764,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
  
      common_speculative_impl_ngram_simple(
              const common_params_speculative & params, uint32_t n_seq,
-@@ -2533,14 +3531,31 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
+@@ -2533,14 +3533,31 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
          : common_speculative_impl(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE, n_seq, params.ngram_simple.size_m)
          , params(params.ngram_simple)
          , config(config)
@@ -6367,7 +6797,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
      }
  
      bool process(const common_batch & /*batch*/) override {
-@@ -2557,12 +3572,59 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
+@@ -2557,12 +3574,59 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
                  continue;
              }
  
@@ -6430,7 +6860,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
      }
  };
  
-@@ -2629,6 +3691,22 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
+@@ -2629,6 +3693,22 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
      // enable trace logging if LLAMA_TRACE is set
      const bool verbose;
  
@@ -6453,7 +6883,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
      struct seq_info {
          // the last position in the prompt that was added to the ngram container
          size_t i_last = 0;
-@@ -2636,11 +3714,16 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
+@@ -2636,11 +3716,16 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
          // length of the last drafted n-gram (number of tokens returned by draft)
          size_t n_draft_last = 0;
  
@@ -6471,7 +6901,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
  
      common_speculative_impl_ngram_mod(
              const common_params_speculative & params,
-@@ -2651,6 +3734,40 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
+@@ -2651,6 +3736,40 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
          , verbose(std::getenv("LLAMA_TRACE") != nullptr) {
          static_assert(sizeof(llama_token) == sizeof(common_ngram_mod::entry_t));
  
@@ -6512,7 +6942,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
          SPC_TRC("%s", "adding speculative implementation 'ngram-mod'\n");
          SPC_TRC("- n_match=%d, n_max=%d, n_min=%d\n",
                  this->params.n_match, this->params.n_max, this->params.n_min);
-@@ -2666,10 +3783,25 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
+@@ -2666,10 +3785,25 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
      }
  
      void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
@@ -6538,7 +6968,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
  
          const size_t n = mod.get_n();
          if (prompt.size() < n) {
-@@ -2690,6 +3822,10 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
+@@ -2690,6 +3824,10 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
              SPC_WRN("ngram_mod occupancy %.2f exceeds threshold (%.2f) - resetting\n", f, f_thold);
  
              mod.reset();
@@ -6549,7 +6979,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
          }
      }
  
-@@ -2702,8 +3838,72 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
+@@ -2702,8 +3840,72 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
          const auto & prompt = *dparams.prompt;
  
          sinfo.n_draft_last = 0;
@@ -6622,7 +7052,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
          if (cur_len < mod.get_n()) {
              return;
          }
-@@ -2719,13 +3919,13 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
+@@ -2719,13 +3921,13 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
              sinfo.i_last = cur_len - n;
          }
  
@@ -6638,7 +7068,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
              const llama_token token = mod.get(result.data() + i);
              if (token == common_ngram_mod::EMPTY) {
                  if (i < params.n_min) {
-@@ -2767,6 +3967,12 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
+@@ -2767,6 +3969,12 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
          }
      }
  
@@ -6651,7 +7081,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
      void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
          if (is_other) {
              return;
-@@ -2779,20 +3985,45 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
+@@ -2779,20 +3987,45 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
              const double f_acc = (double)n_accepted / (double)sinfo.n_draft_last;
              if (f_acc < 0.25) {
                  sinfo.n_low++;
@@ -6704,7 +7134,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
  };
  
  struct common_speculative_impl_ngram_cache : public common_speculative_impl {
-@@ -2953,6 +4184,78 @@ struct common_speculative {
+@@ -2953,6 +4186,79 @@ struct common_speculative {
      std::vector<common_speculative_impl *> impl_last;
  
      std::vector<double> synth_probs;
@@ -6728,6 +7158,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
 +    llama_chonk_moe_counters moe_prev;
 +    bool moe_prev_valid = false;
 +    chonk::ExpertFootprint pending_fp = {};
++    std::unique_ptr<chonk_union::Round> bounded;
 +
 +    // the verify width cap disabled an n-gram drafter / any drafter, each is reported once
 +    bool warned_ngram_cap = false;
@@ -6783,7 +7214,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
  };
  
  static common_ngram_map get_common_ngram_map(
-@@ -3008,6 +4311,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
+@@ -3008,6 +4314,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
          case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:   return "draft-dspark";
          case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:  return "draft-dflash2";
          case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR: return "draft-lilicorr";
@@ -6791,7 +7222,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
          case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:   return "ngram-simple";
          case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:    return "ngram-map-k";
          case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:  return "ngram-map-k4v";
-@@ -3061,6 +4365,11 @@ std::vector<common_speculative_type> common_speculative_types_from_gguf(const st
+@@ -3061,6 +4368,11 @@ std::vector<common_speculative_type> common_speculative_types_from_gguf(const st
      }
  
      const std::string arch = gguf_get_val_str(gguf_ctx.get(), arch_id);
@@ -6803,7 +7234,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
      if (arch != "dflash") {
          const uint32_t block_count = gguf_get_val_u32(gguf_ctx.get(), gguf_find_key(gguf_ctx.get(), (arch + ".block_count").c_str()));
  
-@@ -3087,20 +4396,41 @@ static uint32_t common_get_enabled_speculative_configs(const std::vector<common_
+@@ -3087,20 +4399,41 @@ static uint32_t common_get_enabled_speculative_configs(const std::vector<common_
      return result;
  }
  
@@ -6854,7 +7285,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
              case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
                  n_max = std::max(n_max, (int32_t) spec->ngram_simple.size_m);
                  break;
-@@ -3118,6 +4448,7 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
+@@ -3118,6 +4451,7 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
                  break;
              case COMMON_SPECULATIVE_TYPE_NONE:
              case COMMON_SPECULATIVE_TYPE_COUNT:
@@ -6862,7 +7293,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
                  break;
          }
      }
-@@ -3136,6 +4467,10 @@ int32_t common_speculative_n_max(const common_speculative * spec) {
+@@ -3136,6 +4470,10 @@ int32_t common_speculative_n_max(const common_speculative * spec) {
          n_max = std::max(n_max, std::max(0, impl->n_max));
      }
  
@@ -6873,7 +7304,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
      return n_max;
  }
  
-@@ -3276,7 +4611,8 @@ common_params common_base_params_to_speculative(const common_params & params) {
+@@ -3276,7 +4614,8 @@ common_params common_base_params_to_speculative(const common_params & params) {
              return t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH  ||
                     t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK  ||
                     t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
@@ -6883,7 +7314,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
          });
      if (has_block_draft) {
          // per-seq output positions: DFlash decodes anchor + n_max masks (n_max + 1); DSpark n_max -> +1 covers both
-@@ -3395,9 +4731,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+@@ -3395,9 +4734,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
          // the DFlash family types share the draft context, so one run uses at most one of them
          const uint32_t dflash_configs = enabled_configs & (
                  (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)  | (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) |
@@ -6896,7 +7327,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
          }
  
          auto add_config_if_enabled = [&](common_speculative_type type, bool available = true) {
-@@ -3407,7 +4744,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+@@ -3407,7 +4747,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
          };
  
          // when adding a new type - update here the logic above
@@ -6905,7 +7336,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
  
          // this list here defines the priority of the speculators
          // the one with highest priority are listed first
-@@ -3424,10 +4761,21 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+@@ -3424,10 +4764,21 @@ common_speculative * common_speculative_init(common_params_speculative & params,
          add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK,   params.draft.ctx_dft != nullptr);
          add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2,  params.draft.ctx_dft != nullptr);
          add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR, params.draft.ctx_dft != nullptr);
@@ -6927,7 +7358,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
      for (const common_speculative_config & config : configs) {
          switch (config.type) {
              case COMMON_SPECULATIVE_TYPE_NONE:
-@@ -3444,6 +4792,13 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+@@ -3444,6 +4795,13 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                  impls.push_back(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq));
                  break;
              }
@@ -6941,7 +7372,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
              case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
              case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
              case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
-@@ -3557,10 +4912,49 @@ common_speculative * common_speculative_init(common_params_speculative & params,
+@@ -3557,10 +4915,49 @@ common_speculative * common_speculative_init(common_params_speculative & params,
          /* .impls       = */ std::move(impls),
          /* .impl_last   = */ std::vector<common_speculative_impl *>(n_seq, nullptr),
          /* .synth_probs = */ {},
@@ -6991,7 +7422,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
      const auto rates = common_speculative_synth_rates_resolve(&params, n_max_effective);
  
      std::vector<std::string> rates_str;
-@@ -3604,11 +4998,60 @@ common_speculative_draft_params & common_speculative_get_draft_params(
+@@ -3604,11 +5001,61 @@ common_speculative_draft_params & common_speculative_get_draft_params(
      return spec->dparams[seq_id];
  }
  
@@ -7022,6 +7453,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
 +            any_fp = any_fp || impl->policy->footprint_enabled();
 +        }
 +    }
++    spec->bounded.reset();
 +    spec->pending_fp = {};
 +    if (any_fp && spec->ctx_tgt != nullptr) {
 +        spec->moe_prev       = llama_chonk_get_moe_counters(spec->ctx_tgt);
@@ -7052,7 +7484,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
      for (auto & impl : spec->impls) {
          common_time_meas tm(impl->t_begin_us, !impl->gen_perf);
          impl->begin(seq_id, prompt);
-@@ -3623,13 +5066,196 @@ bool common_speculative_process(common_speculative * spec, const common_batch &
+@@ -3623,13 +5070,221 @@ bool common_speculative_process(common_speculative * spec, const common_batch &
          return result;
      }
  
@@ -7060,7 +7492,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
 +    const int64_t t0 = prof_on ? ggml_time_us() : 0;
 +
 +    spec->round_rows += batch.size();
-+    if (batch.size() > 0 && spec->ctx_tgt != nullptr) {
++    if (!spec->bounded && batch.size() > 0 && spec->ctx_tgt != nullptr) {
 +        bool any_fp = false;
 +        for (const auto & impl : spec->impls) {
 +            if (impl->policy && impl->policy->footprint_enabled()) {
@@ -7246,10 +7678,35 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
 +    return best > 0 ? best : capped;
 +}
 +
++static common_speculative_impl_draft_dspark * union_head(common_speculative * spec) {
++    if (!spec || spec->impls.size() != 1 || spec->dparams.size() != 1 || spec->lazy ||
++        !spec->synth_probs.empty() || !spec->suffix_anchors.empty() ||
++        spec->impls[0]->type != COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) return nullptr;
++    return static_cast<common_speculative_impl_draft_dspark *>(spec->impls[0].get());
++}
++
++void chonk_union::calibrate(common_speculative * spec, const History & table) {
++    require(enabled() && union_head(spec) && !spec->bounded);
++    spec->bounded = std::make_unique<Round>();
++    spec->bounded->past = table;
++    spec->bounded->frozen = true;
++}
++
++llama_tokens common_speculative_union_verify(common_speculative * spec, common_batch & rows, common_sampler_ptr & sampler) {
++    auto * head = union_head(spec);
++    chonk_union::require(head && spec->bounded);
++    return spec->bounded->verify(*head,rows,sampler,spec->dparams.front());
++}
++
++void common_speculative_union_settle(common_speculative * spec, int emitted, int replay) {
++    if (spec && spec->bounded && spec->bounded->active) {
++        spec->bounded->settle(*union_head(spec),emitted,replay);
++    }
++}
  void common_speculative_draft(common_speculative * spec) {
      if (spec == nullptr) {
          return;
-@@ -3653,12 +5279,139 @@ void common_speculative_draft(common_speculative * spec) {
+@@ -3653,12 +5308,164 @@ void common_speculative_draft(common_speculative * spec) {
          }
      }
  
@@ -7271,6 +7728,31 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
 +
 +    spec->round_rows = 0;
 +    spec->pending_fp = {};
++    if (dparams.size() == 1 && dparams[0].forecast_room > 0) {
++        auto & dp = dparams[0];
++        spec->impl_last[0] = nullptr;
++        spec->round_drafted = 0;
++        if (auto * head = union_head(spec)) {
++            if (!spec->bounded) spec->bounded = std::make_unique<chonk_union::Round>();
++            spec->bounded->propose(*head,dparams);
++            if (!dp.result->empty()) {
++                spec->impl_last[0] = head;
++                spec->round_drafted = int(dp.result->size());
++                spec->round_rows = spec->round_drafted+1;
++                ++head->n_gen_drafts;
++                head->n_gen_tokens += dp.result->size();
++                if (prof_on) {
++                    auto & rp = spec->prof_rounds[0];
++                    rp.source = "union-dspark";
++                    rp.n_draft_raw = spec->bounded->bid.d;
++                    rp.n_draft_trunc = spec->round_drafted;
++                }
++            }
++        }
++        dp.drafting = false;
++        dp.forecast_room = 0;
++        return;
++    }
 +
 +    std::vector<int32_t> saved_n_max(dparams.size(), -1);
 +    std::vector<bool>    saved_drafting(dparams.size(), false);
@@ -7390,7 +7872,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
  
          int n_drafting = 0;
  
-@@ -3668,35 +5421,89 @@ void common_speculative_draft(common_speculative * spec) {
+@@ -3668,35 +5475,89 @@ void common_speculative_draft(common_speculative * spec) {
              if (!dp.drafting) {
                  continue;
              }
@@ -7418,16 +7900,16 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
 +                if (cap > 0 && (int32_t) result.size() > cap) {
 +                    SPC_DBG("truncating draft from %zu to verify cap %d tokens\n", result.size(), cap);
 +                    result.resize(cap);
-+
+ 
+-                        // trim the candidates only if the drafter produced them (n-gram drafters do not)
+-                        if (dp.result_q && !dp.result_q->empty()) {
+-                            dp.result_q->resize(dp.n_max);
 +                    // trim the candidates only if the drafter produced them (n-gram drafters do not)
 +                    if (dp.result_q && !dp.result_q->empty()) {
 +                        dp.result_q->resize(cap);
 +                    }
 +                }
- 
--                        // trim the candidates only if the drafter produced them (n-gram drafters do not)
--                        if (dp.result_q && !dp.result_q->empty()) {
--                            dp.result_q->resize(dp.n_max);
++
 +                if (!result.empty()) {
 +                    const int bucketed = impl->fixed_verify ? (int) result.size() :
 +                            common_speculative_bucket_draft_len((int) result.size(), cap, is_ngram);
@@ -7489,7 +7971,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
                  }
              }
  
-@@ -3721,6 +5528,15 @@ void common_speculative_draft(common_speculative * spec) {
+@@ -3721,6 +5582,15 @@ void common_speculative_draft(common_speculative * spec) {
  }
  
  void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted) {
@@ -7505,7 +7987,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
      common_speculative_impl * impl = spec->impl_last[seq_id];
  
      if (impl == nullptr) {
-@@ -3728,6 +5544,13 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
+@@ -3728,6 +5598,13 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
          return;
      }
  
@@ -7519,7 +8001,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
      {
          common_time_meas tm(impl->t_accept_us, !impl->gen_perf);
  
-@@ -3744,18 +5567,74 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
+@@ -3744,18 +5621,74 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
              impl->n_acc_tokens += n_accepted;
          }
  
@@ -7595,7 +8077,7 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
  // TODO: support the case of more than one speculative implementations having a state
  bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data) {
      if (spec == nullptr) {
-@@ -3815,14 +5694,33 @@ void common_speculative_print_stats(const common_speculative * spec) {
+@@ -3815,14 +5748,33 @@ void common_speculative_print_stats(const common_speculative * spec) {
              str_stats = ", #mean acc len = " + oss.str() + ", #acc rate/pos = (" + tmp.str() + ")";
          }
  
@@ -7631,10 +8113,18 @@ index c91ab11c3c7dc404ba8df72b0b8eaff43c856fe6..b93ffe22e706056aa893c097084960f5
 +    }
  }
 diff --git a/common/speculative.h b/common/speculative.h
-index 949114f356096c5e54352783ad279ed3fba96819..c39fc49bb1ad373c8fcd1b5322e348cf545eaa55 100644
+index 949114f356096c5e54352783ad279ed3fba96819..ca833d084d5bc5f2285a8073040c26d5d2448bde 100644
 --- a/common/speculative.h
 +++ b/common/speculative.h
-@@ -29,6 +29,9 @@ int32_t common_speculative_n_max(const common_params_speculative * spec);
+@@ -2,6 +2,7 @@
+ 
+ #include "llama.h"
+ #include "common.h"
++#include "sampling.h"
+ 
+ struct common_speculative;
+ 
+@@ -29,6 +30,9 @@ int32_t common_speculative_n_max(const common_params_speculative * spec);
  // return the max number of draft tokens from the initialized implementations
  int32_t common_speculative_n_max(const common_speculative * spec);
  
@@ -7644,7 +8134,7 @@ index 949114f356096c5e54352783ad279ed3fba96819..c39fc49bb1ad373c8fcd1b5322e348cf
  // validate and resolve the unconditional synthetic acceptance rates
  std::vector<double> common_speculative_synth_rates_resolve(const common_params_speculative * spec, int32_t n_max);
  
-@@ -46,6 +49,16 @@ struct common_speculative_output_limits {
+@@ -46,6 +50,16 @@ struct common_speculative_output_limits {
  common_speculative_output_limits common_speculative_get_output_limits(
          int32_t n_batch, int32_t n_parallel, int32_t n_draft);
  
@@ -7661,7 +8151,7 @@ index 949114f356096c5e54352783ad279ed3fba96819..c39fc49bb1ad373c8fcd1b5322e348cf
  // return true if the target and draft models have compatible vocabs
  bool common_speculative_are_compatible(const llama_model * model_tgt, const llama_model * model_dft);
  
-@@ -79,10 +92,18 @@ struct common_speculative_draft_params {
+@@ -79,10 +93,19 @@ struct common_speculative_draft_params {
      // the target's temp and seed, read only when the drafter samples probabilistically
      float    temp = 1.0f;
      uint32_t seed = LLAMA_DEFAULT_SEED;
@@ -7670,6 +8160,7 @@ index 949114f356096c5e54352783ad279ed3fba96819..c39fc49bb1ad373c8fcd1b5322e348cf
 +
 +    // the output has a grammar, CHONK_SUFFIX_PATTERNS=1 stays out
 +    bool grammar = false;
++    int32_t forecast_room = 0;
  };
  
  common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
@@ -7680,7 +8171,16 @@ index 949114f356096c5e54352783ad279ed3fba96819..c39fc49bb1ad373c8fcd1b5322e348cf
  // optionally call once at the beginning of a new generation
  void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, const llama_tokens & prompt);
  
-@@ -102,6 +123,29 @@ void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id
+@@ -91,6 +114,8 @@ bool common_speculative_process(common_speculative * spec, const common_batch &
+ 
+ // generate drafts for the sequences specified with `common_speculative_get_draft_params`
+ void common_speculative_draft(common_speculative * spec);
++llama_tokens common_speculative_union_verify(common_speculative * spec, common_batch & rows, common_sampler_ptr & sampler);
++void common_speculative_union_settle(common_speculative * spec, int emitted, int replay);
+ 
+ // informs the speculative context that n_accepted tokens were accepted by the target model
+ void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
+@@ -102,6 +127,29 @@ void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id
  // print statistics about the speculative decoding
  void common_speculative_print_stats(const common_speculative * spec);
  
@@ -41296,10 +41796,10 @@ index 0000000000000000000000000000000000000000..810bb43eab3ac0f17bdce01cba5300d1
 +#endif
 diff --git a/src/chonk/chonk-env-registry.inc b/src/chonk/chonk-env-registry.inc
 new file mode 100644
-index 0000000000000000000000000000000000000000..f096d8f8827125adb930ee6178a7ca40e32761d3
+index 0000000000000000000000000000000000000000..2fbe5b5c090543da0ee8b7fe607b9cde5e71d408
 --- /dev/null
 +++ b/src/chonk/chonk-env-registry.inc
-@@ -0,0 +1,421 @@
+@@ -0,0 +1,422 @@
 +#ifndef CHONK_ENV_ENTRY
 +#define CHONK_ENV_ENTRY(name, type, defval, bounds, owner, dead_end_ref)
 +#define CHONK_ENV_ENTRY_DEFINED_LOCALLY 1
@@ -41553,6 +42053,7 @@ index 0000000000000000000000000000000000000000..f096d8f8827125adb930ee6178a7ca40
 +CHONK_ENV_ENTRY("CHONK_SPEC_RELEASE_THRESH", "float", "0.25", "0.0..1.0", "speculative", "NONE")
 +CHONK_ENV_ENTRY("CHONK_SPEC_SHAPE_STABLE", "bool", "0", "0..1", "speculative", "NONE")
 +CHONK_ENV_ENTRY("CHONK_SPEC_SPIKE_THRESH", "float", "0.35", "0.0001..1.0", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_SPEC_UNION", "bool", "0", "0..1", "speculative", "NONE")
 +CHONK_ENV_ENTRY("CHONK_STARTUP_SEED", "bool", "0", "0..1", "engine", "NONE")
 +CHONK_ENV_ENTRY("CHONK_STARTUP_SEED_FILE", "path", "", "free", "engine", "NONE")
 +CHONK_ENV_ENTRY("CHONK_STARTUP_SEED_FRAC", "float", "0.85", "0.0..1.0", "engine", "NONE")
@@ -91286,10 +91787,10 @@ index 0000000000000000000000000000000000000000..a4c9ebfea198e44c6b7357b1387a79e4
 +endif()
 diff --git a/tests/chonk/CMakeLists.txt b/tests/chonk/CMakeLists.txt
 new file mode 100644
-index 0000000000000000000000000000000000000000..c5ffb5324e0014109a85b014b34635629f13b58c
+index 0000000000000000000000000000000000000000..d3d0d7d8139ae45c6e17cac4f57f4f035d000aad
 --- /dev/null
 +++ b/tests/chonk/CMakeLists.txt
-@@ -0,0 +1,432 @@
+@@ -0,0 +1,435 @@
 +# All chonk tests. tests/CMakeLists.txt only has the add_subdirectory line, so a lane of v3.0 adds its tests in a new
 +# file here, 2a.cmake to 2e.cmake and 3a.cmake, and changes nothing else.
 +# The functions llama_build, llama_test and llama_build_and_test come from ../CMakeLists.txt.
@@ -91458,6 +91959,9 @@ index 0000000000000000000000000000000000000000..c5ffb5324e0014109a85b014b3463562
 +
 +llama_build_and_test(test-chonk-draft-policy-fp.cpp LABEL main)
 +target_include_directories(test-chonk-draft-policy-fp PRIVATE ${PROJECT_SOURCE_DIR}/common)
++llama_build_and_test(test-chonk-spec-union.cpp LABEL main)
++target_include_directories(test-chonk-spec-union PRIVATE ${PROJECT_SOURCE_DIR}/common)
++set_tests_properties(test-chonk-spec-union PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1")
 +
 +# Wave B1: Cycle-1 -> Cycle-2 LoopCarry unit tests (CPU only)
 +set(LOOP_CARRY_EXTRA_SOURCES)
@@ -127676,6 +128180,250 @@ index 0000000000000000000000000000000000000000..30efe25288996ced788f09a90521085b
 +    printf("test-chonk-seams: all tests OK\n");
 +    return 0;
 +}
+diff --git a/tests/chonk/test-chonk-spec-union.cpp b/tests/chonk/test-chonk-spec-union.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..e773bd893a57db8f645bb7b618e4a4b914448435
+--- /dev/null
++++ b/tests/chonk/test-chonk-spec-union.cpp
+@@ -0,0 +1,238 @@
++#include "chonk-draft-policy.h"
++#include <iostream>
++#include <tuple>
++
++using namespace chonk_union;
++
++static void check(bool ok) {
++    if (!ok) throw std::runtime_error("test failed");
++}
++
++template<class F>
++static void invalid(F fn) {
++    bool failed = false;
++    try { fn(); } catch (const std::exception &) { failed = true; }
++    check(failed);
++}
++
++using Law = std::vector<uint64_t>;
++static int rational() {
++    std::vector<Law> grid;
++    for (uint64_t a=0; a<=5; ++a) for (uint64_t b=0; b<=5-a; ++b) grid.push_back({a,b,5-a-b});
++    int count = 0;
++    for (const auto & p : grid) for (const auto & q : grid) {
++        uint64_t z = 0;
++        for (size_t i=0; i<3; ++i) if (p[i]>q[i]) z += p[i]-q[i];
++        const uint64_t mult = z ? z : 1;
++        Law total(3), accepted(3);
++        for (size_t y=0; y<3; ++y) for (uint64_t u=0; u<q[y]; ++u) for (uint64_t v=0; v<mult; ++v) {
++            int draws = 0;
++            const auto x = reject(p,q,y,[&](uint64_t n) {
++                check(n == (draws ? z : q[y]));
++                return draws++ ? v : u;
++            });
++            check(x.id < 3 && draws == (p[y] >= q[y] ? 0 : u < p[y] ? 1 : 2));
++            ++total[x.id];
++            if (x.accepted) {
++                check(y == x.id);
++                ++accepted[y];
++            } else check(y != x.id);
++        }
++        for (size_t i=0; i<3; ++i) {
++            check(total[i] == mult*p[i]);
++            check(accepted[i] == mult*(std::min)(p[i],q[i]));
++        }
++        ++count;
++    }
++    for (const auto & p : grid) for (size_t y=0; y<3; ++y) {
++        Law accepted(3), residual(3);
++        for (size_t z=0; z<3; ++z) for (uint64_t k=0; k<p[z]; ++k) {
++            if (point_accept(int32_t(y),int32_t(z))) ++accepted[y];
++            else ++residual[z];
++        }
++        for (size_t i=0; i<3; ++i) {
++            check(accepted[i]+residual[i] == p[i]);
++            check(accepted[i] == (i == y ? p[i] : 0));
++        }
++    }
++    const uint64_t n = uint64_t(1)<<62;
++    const auto tiny = reject({n-1,1},{n,0},0,[](uint64_t end) { return end-1; });
++    check(!tiny.accepted && tiny.id == 1);
++    const auto zero = [](uint64_t) { return uint64_t(0); };
++    invalid([&] { reject({1},{0},0,zero); });
++    invalid([&] { reject({1},{2},0,zero); });
++    invalid([&] { reject({1},{1},1,zero); });
++    invalid([&] { reject({1,1},{2},0,zero); });
++    invalid([&] { reject({UINT64_MAX,1},{1,1},0,zero); });
++    invalid([&] { reject({0,1},{1,0},0,[](uint64_t m) { return m; }); });
++    Law many(257), point(257);
++    many[256] = point[0] = 1;
++    check(reject(many,point,0,zero).id == 256);
++    int stale_a = 0, fixed_a = 0;
++    for (int y=0; y<2; ++y) for (uint64_t u=0; u<2; ++u) {
++        const auto draw = [u](uint64_t end) { return end == 1 ? uint64_t(0) : u; };
++        stale_a += y == 0 || u == 0;
++        fixed_a += y == 0 ? reject({1,1},{2,0},0,draw).id == 0 : u == 0;
++    }
++    check(stale_a == 3 && fixed_a == 2);
++    return count;
++}
++
++static int planner() {
++    int count = 0;
++    for (int d=0; d<=6; ++d) for (int v=0; v<=2; ++v)
++    for (int r=0; r<=3; ++r) for (int m=0; m<=3; ++m)
++    for (int extra=0; extra<=1; ++extra) for (int phys=0; phys<=7; ++phys) {
++        auto cap = bound(d,v,10,m,phys,extra,r,2,2);
++        int want = 0;
++        for (int i=1; i<=2; ++i) if (i<=d && i<=v && i+1<=r && i+extra<=phys && i>=m) want=i;
++        check(cap.v == want);
++        check(cap.d == (want ? (std::min)(d,phys-extra) : 0));
++        ++count;
++    }
++    check(bound(6,2,6,1,7,1,3,0,2).v == 0);
++    check(bound(6,2,6,1,7,1,3,1,2).v == 1);
++    check(bound(6,2,6,1,7,1,3,2,1).v == 1);
++    check(graph_cap(0) == 7 && graph_cap(1) == 1 && graph_cap(3) == 3 && graph_cap(UINT32_MAX) == 7);
++    Bin shallow;
++    for (int i=0; i<65; ++i) shallow.add(1,1,1,1);
++    check(shallow.ready(1) && !shallow.ready(2));
++    const Limits cap{6,2,1};
++    History h;
++    for (int i=0; i<31; ++i) h.joint[6][2].add(2,3,40,16);
++    for (int i=0; i<32; ++i) {
++        h.joint[6][1].add(2,2,30,10);
++        h.joint[2][1].add(1,0.1,99,1);
++        h.joint[0][0].add(1,1.1,10,3);
++    }
++    check(h.choose(cap,0,0).v == 2);
++    h.joint[6][2].add(2,3,40,16);
++    check(h.choose(cap,0,0).v == 1 && h.choose(cap,0,0).d == 6);
++    check(h.choose(cap,0,4).v == 0);
++    check(h.choose(cap,14,0).v == 0);
++    h.joint[2][1] = h.joint[6][1];
++    check(h.choose(cap,0,0).d == 2);
++    check(h.choose(cap,0,0,6).d == 6);
++    check(h.choose({6,1,2},0,0,6).v == 0);
++    check(h.choose({6,2,1},0,0,7).v == 0);
++    return count;
++}
++
++static int footprints() {
++    int count = 0;
++    for (int mask=0; mask<4096; ++mask) {
++        std::vector<Slice> ids;
++        int charges[2]{};
++        for (int tier=0; tier<2; ++tier) for (int bit=0; bit<2; ++bit) {
++            bool hit = false;
++            for (int row=0; row<3; ++row) {
++                if ((mask >> (4*row+2*tier+bit)) & 1) {
++                    hit = true;
++                    ids.push_back({uint64_t(bit),3,0,uint64_t(tier ? 13 : 7),tier});
++                }
++            }
++            if (hit) charges[tier] += tier ? 13 : 7;
++        }
++        const auto cost = union_bytes(ids);
++        std::reverse(ids.begin(),ids.end());
++        check(cost == union_bytes(ids) && cost[0] == uint64_t(charges[0]) && cost[1] == uint64_t(charges[1]));
++        ++count;
++    }
++    History h;
++    h.record({6,2},2,1,{{1,0,7,19,0},{1,0,3,9,0},{1,0,0,5,0},{1,0,2,3,0},
++                          {1,1,7,19,0},{1,0,4,9,1},{2,0,0,4,1}});
++    check(h.joint[6][2].host == 31 && h.joint[6][2].disk == 9);
++    invalid([&] { h.record({7,2},1,1,{}); });
++    invalid([&] { union_bytes({{0,1,4,3,0}}); });
++    invalid([&] { union_bytes({{0,1,3,4,2}}); });
++    invalid([&] { union_bytes({{0,1,0,UINT64_MAX,0},{0,2,0,1,0}}); });
++    return count;
++}
++
++using Tokens = std::vector<int32_t>;
++struct State {
++    Tokens kv, shortconv, gates, pools, taps, pending;
++    uint32_t kda = 1;
++    int sampler = 0;
++    void step(int x) {
++        const int r = int(kv.size());
++        kv.push_back(x);
++        for (int c : shortconv) kda = kda*7u+uint32_t(c);
++        kda = kda*(uint32_t(x)+1u)+uint32_t(r);
++        shortconv.push_back(x);
++        if (shortconv.size()>3) shortconv.erase(shortconv.begin());
++        gates.push_back(11*r+x);
++        if (gates.size()==4) {
++            pools.push_back(gates[0]+2*gates[1]+3*gates[2]+4*gates[3]);
++            gates.clear();
++        }
++        taps.push_back(x*13+r);
++        pending.assign(1,x);
++    }
++    auto fields() const { return std::tie(kv,shortconv,gates,pools,taps,pending,kda,sampler); }
++};
++
++static int transactions() {
++    int count = 0;
++    for (int n=0; n<12; ++n) for (int v=1; v<=2; ++v) for (int a=0; a<=v; ++a)
++    for (int stop=0; stop<=a+1; ++stop) {
++        const int consumed = stop ? stop : a+1;
++        const int anchor = 4;
++        Tokens ids = {5,6};
++        ids.resize(v);
++        State base;
++        for (int i=0; i<n; ++i) base.step(i%3);
++        for (int failure=-1; failure<=consumed+2; ++failure) {
++            State state = base;
++            int event = 0, published = 0, aborted = 0;
++            auto fault = [&] { if (event++ == failure) throw std::runtime_error("injected"); };
++            auto trial = [&] {
++                state.step(anchor);
++                for (auto x : ids) state.step(x);
++                fault();
++            };
++            auto restore = [&] { state = base; fault(); };
++            auto serial = [&](size_t pos) {
++                const int i = int(pos);
++                state.step(i ? ids[i-1] : anchor);
++                ++state.sampler;
++                fault();
++                return std::make_pair(i<a ? ids[i] : 7,stop == i+1);
++            };
++            auto abort_round = [&] { state = base; ++aborted; };
++            auto commit = [&](const Tokens &) { fault(); ++published; };
++            Tokens out;
++            bool threw = false;
++            try { out = transact(ids,trial,restore,serial,abort_round,commit); }
++            catch (const std::runtime_error &) { threw = true; }
++            check(threw == (failure>=0));
++            if (threw) {
++                check(published==0 && aborted==1 && state.fields()==base.fields());
++            } else {
++                State expected = base;
++                Tokens expected_ids;
++                for (int i=0; i<consumed; ++i) {
++                    expected.step(i ? ids[i-1] : anchor);
++                    expected_ids.push_back(i<a ? ids[i] : 7);
++                    ++expected.sampler;
++                }
++                check(published==1 && aborted==0 && out==expected_ids);
++                check(state.fields()==expected.fields());
++                check(state.pools.size()==size_t(n+consumed)/4 && state.gates.size()==size_t(n+consumed)%4);
++                for (int i=0; i<16; ++i) {
++                    state.step(i ? i%5 : out.back());
++                    expected.step(i ? i%5 : expected_ids.back());
++                    check(state.fields()==expected.fields());
++                }
++            }
++            ++count;
++        }
++    }
++    return count;
++}
++
++int main() {
++    const int a = rational(), b = planner(), c = transactions(), d = footprints();
++    check(a == 441 && b == 5376 && c == 948 && d == 4096);
++    std::cout << "PASS laws=" << a << " geometry=" << b << " transactions=" << c << " unions=" << d << '\n';
++}
 diff --git a/tests/chonk/test-chonk-startup-seed.cpp b/tests/chonk/test-chonk-startup-seed.cpp
 new file mode 100644
 index 0000000000000000000000000000000000000000..25412c2270591b11846677f9e79112a5a2b26638
@@ -132819,7 +133567,7 @@ index 52c694553dd81ccbbe775c2a7856a73af0a259b8..98b51c0a2891237640af71e4e624b4bb
  
  MTMD_API const char * mtmd_default_marker(void);
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2bd9178f77 100644
+index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..2b4ccad6c197e47b1956d5b9178f65aebcf61086 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -3,6 +3,15 @@
@@ -132838,7 +133586,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
  #include "server-common.h"
  #include "server-decision.h"
  #include "server-http.h"
-@@ -16,10 +25,15 @@
+@@ -16,17 +25,26 @@
  #include "build-info.h"
  #include "common.h"
  #include "fit.h"
@@ -132852,9 +133600,10 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
 +#include "chonk-sampling.h"
 +#include "chonk-draft-policy.h"
  #include "speculative.h"
++#include "chonk-spec-union.h"
  #include "mtmd.h"
  #include "mtmd-helper.h"
-@@ -27,6 +41,9 @@
+ #include "base64.hpp"
  
  #include <algorithm>
  #include <cstddef>
@@ -132864,7 +133613,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
  #include <cinttypes>
  #include <deque>
  #include <exception>
-@@ -47,6 +64,252 @@
+@@ -47,6 +65,252 @@
  
  constexpr int HTTP_POLLING_SECONDS = 1;
  
@@ -133117,7 +133866,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
  static common_speculative_output_limits server_output_limits(const common_params & params) {
      if (!params.mmproj.path.empty()) {
          const auto mcaps = mtmd_get_cap_from_file(params.mmproj.path.c_str());
-@@ -61,8 +324,12 @@ static common_speculative_output_limits server_output_limits(const common_params
+@@ -61,8 +325,12 @@ static common_speculative_output_limits server_output_limits(const common_params
          return { params.n_batch, 1 };
      }
  
@@ -133131,7 +133880,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
  
      result.total   = std::max<int32_t>(1, result.total);
      result.per_seq = std::max<int32_t>(1, result.per_seq);
-@@ -189,6 +456,7 @@ struct server_media : common_batch::embd_source {
+@@ -189,6 +457,7 @@ struct server_media : common_batch::embd_source {
  };
  
  struct server_batch {
@@ -133139,7 +133888,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
      common_batch view; // the rendered sub-batch [off, off + n_tokens), see render()
  
      struct token {
-@@ -266,6 +534,7 @@ struct server_batch {
+@@ -266,6 +535,7 @@ struct server_batch {
          embd.clear();
          view.clear();
          media.clear();
@@ -133147,7 +133896,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
          slot_batched      = nullptr;
          alora_scale       = -1.0f;
          alora_disabled_id = 0;
-@@ -340,6 +609,11 @@ struct server_slot {
+@@ -340,6 +610,11 @@ struct server_slot {
      llama_context * ctx_tgt = nullptr;
      llama_context * ctx_dft = nullptr;
  
@@ -133159,7 +133908,15 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
      common_memory mem;
  
      // multimodal
-@@ -524,6 +798,57 @@ struct server_slot {
+@@ -371,6 +646,7 @@ struct server_slot {
+     common_speculative * spec;
+ 
+     llama_tokens spec_draft;
++    llama_tokens spec_verified;
+ 
+     // draft candidates per token in spec_draft; only draft-simple and draft-mtp fill it
+     std::vector<std::vector<llama_token_data>> spec_draft_q;
+@@ -524,6 +800,57 @@ struct server_slot {
      int64_t t_print_last = 0;
      int32_t n_gen_last = 0;
  
@@ -133217,7 +133974,15 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
      void reset() {
          SLT_DBG(*this, "%s", "\n");
  
-@@ -560,10 +885,13 @@ struct server_slot {
+@@ -544,6 +871,7 @@ struct server_slot {
+ 
+         if (can_speculate()) {
+             spec_draft.clear();
++            spec_verified.clear();
+             spec_i_batch.clear();
+             spec_ckpt.clear();
+         }
+@@ -560,10 +888,13 @@ struct server_slot {
          // note: callback_on_reset() must have run before this, see release()
          stats = {};
          n_accepted_per_pos.clear();
@@ -133232,7 +133997,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
  
          // clear alora start
          alora_invocation_start = -1;
-@@ -791,6 +1119,14 @@ struct server_slot {
+@@ -791,6 +1122,14 @@ struct server_slot {
  
              SLT_INF(*this, "stop processing: n_tokens = %d, truncated = %d\n", prompt.n_tokens(), truncated);
  
@@ -133247,7 +134012,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
              t_last_used = ggml_time_us();
  
              state = SLOT_STATE_IDLE;
-@@ -1165,6 +1501,25 @@ public:
+@@ -1165,6 +1504,25 @@ public:
          return metrics;
      }
  
@@ -133273,7 +134038,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
      void reset_metrics_bucket() {
          metrics.reset_bucket();
      }
-@@ -1186,7 +1541,12 @@ private:
+@@ -1186,7 +1544,12 @@ private:
      llama_context * ctx_dft   = nullptr;
  
      common_speculative_init_result_ptr spec_init;
@@ -133286,7 +134051,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
      common_context_seq_rm_type ctx_tgt_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
  
      common_context_seq_rm_type ctx_dft_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
-@@ -1226,6 +1586,15 @@ private:
+@@ -1226,6 +1589,15 @@ private:
  
      server_metrics metrics;
  
@@ -133302,7 +134067,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
      // queued prompt stats - llama_decode() is async, so the timing is only valid after a sync
      // note: kept out of server_metrics, which is copied as-is into the task result
      int64_t  t_decode_start  = 0; // start of the last submitted decode
-@@ -1327,6 +1696,89 @@ private:
+@@ -1327,6 +1699,89 @@ private:
          return true;
      }
  
@@ -133392,7 +134157,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
      // load the model and initialize llama_context
      // this may also be called to resume from sleeping state
      bool load_model(common_params & params) {
-@@ -1337,12 +1789,158 @@ private:
+@@ -1337,12 +1792,158 @@ private:
          const bool is_resume = sleeping;
  
          params_base = params;
@@ -133552,7 +134317,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
          const bool spec_mtp = std::find(params_base.speculative.types.begin(),
                                          params_base.speculative.types.end(),
                                          COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params_base.speculative.types.end();
-@@ -1374,6 +1972,7 @@ private:
+@@ -1374,6 +1975,7 @@ private:
          if (has_mmproj) {
              mparams.use_gpu          = params_base.mmproj_use_gpu;
              mparams.device           = params_base.mmproj_device;
@@ -133560,7 +134325,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
              mparams.print_timings    = false;
              mparams.n_threads        = params_base.cpuparams.n_threads;
              mparams.flash_attn_type  = params_base.flash_attn_type;
-@@ -1396,8 +1995,8 @@ private:
+@@ -1396,8 +1998,8 @@ private:
              mmproj_usage_t_us = ggml_time_us() - t_start;
          }
  
@@ -133571,7 +134336,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
          if (has_mmproj && (params_base.fit_params || params_base.moe_cache_fit) && !is_resume) {
              const auto & mmproj_mem = mmproj_usage.backend_mem_usage;
              const int64_t t_elapsed = mmproj_usage_t_us;
-@@ -1407,16 +2006,9 @@ private:
+@@ -1407,16 +2009,9 @@ private:
                      total += size;
                  }
                  SRV_TRC("[mtmd] estimated worst-case memory usage of mmproj is %.2f MiB (took %.2f ms)\n", total / (1024.0 * 1024.0), t_elapsed / 1000.0);
@@ -133591,7 +134356,17 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
                      }
                  }
              } else {
-@@ -1627,6 +2219,7 @@ private:
+@@ -1434,6 +2029,9 @@ private:
+             params_base.load_progress_callback_user_data = &load_progress_text;
+         }
+ 
++        const auto & us = params_base.speculative;
++        if (chonk_union::enabled() && (us.types.size() != 1 || us.types[0] != COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK ||
++                us.chonk_tree || us.has_synth() || us.suffix_hybrid || !chonk_union::strict_routes())) return false;
+         llama_init = common_init_from_params(params_base);
+ 
+         model_tgt = llama_init->model();
+@@ -1627,6 +2225,7 @@ private:
              slots.emplace_back();
          }
  
@@ -133599,7 +134374,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
          // try speculative decoding
          if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
              try {
-@@ -1643,6 +2236,48 @@ private:
+@@ -1643,6 +2242,48 @@ private:
              ctx_dft_seq_rm_type = common_context_can_seq_rm(ctx_dft);
          }
  
@@ -133648,7 +134423,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
          if (spec) {
              SRV_TRC("%s", "speculative decoding context initialized\n");
          } else {
-@@ -1726,6 +2361,7 @@ private:
+@@ -1726,6 +2367,7 @@ private:
  
              slot.callback_on_release = [this](int id_slot) {
                  n_slot_release++;
@@ -133656,7 +134431,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
                  queue_tasks.pop_deferred_tasks(id_slot);
              };
  
-@@ -1828,6 +2464,7 @@ private:
+@@ -1828,6 +2470,7 @@ private:
          params = params_base;
  
          if (!is_resume) {
@@ -133664,7 +134439,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
              return init();
          }
  
-@@ -1858,6 +2495,15 @@ private:
+@@ -1858,6 +2501,15 @@ private:
  
          metrics.init();
  
@@ -133680,7 +134455,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
          if (params_base.cache_idle_slots) {
              if (params_base.cache_ram_mib == 0) {
                  SRV_WRN("%s", "--cache-idle-slots requires --cache-ram, disabling\n");
-@@ -2340,8 +2986,44 @@ private:
+@@ -2340,8 +2992,44 @@ private:
              // TODO: check verify if this actually works with TTS
              use_backend_sampling &= task.type != SERVER_TASK_TYPE_TTS;
  
@@ -133726,7 +134501,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
                  llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
              } else {
                  llama_set_sampler(ctx_tgt, slot.id, nullptr);
-@@ -2358,12 +3040,18 @@ private:
+@@ -2358,12 +3046,18 @@ private:
              }
          } else {
              slot.smpl.reset();
@@ -133745,7 +134520,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
  
          if (slot.task->type == SERVER_TASK_TYPE_TTS) {
              slot.state = SLOT_STATE_PROCESSING_PROMPT;
-@@ -2387,7 +3075,7 @@ private:
+@@ -2387,7 +3081,7 @@ private:
          // no prompt either, the session appends text and audio and asks for responses with its controls
          if (slot.task->type == SERVER_TASK_TYPE_REALTIME) {
              slot.rt = std::make_unique<server_realtime_slot>(ctx_tgt, mctx, slot.id, slot.n_ctx, slot.task->params.sampling,
@@ -133754,7 +134529,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
              slot.prompt_clear();
              slot.stats.update_prompt_start();
              slot.state      = SLOT_STATE_GENERATING;
-@@ -2732,6 +3420,92 @@ private:
+@@ -2732,6 +3426,92 @@ private:
  
          res->generation_params = slot.task->params; // copy the parameters
  
@@ -133847,7 +134622,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
          queue_results.send(std::move(res));
      }
  
-@@ -3348,7 +4122,14 @@ private:
+@@ -3348,7 +4128,14 @@ private:
  
                      const int id_task = task.id;
  
@@ -133863,7 +134638,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
  
                      server_slot * slot = plan.id_slot == -1 ? nullptr : get_slot_by_id(plan.id_slot);
  
-@@ -3495,6 +4276,13 @@ private:
+@@ -3495,6 +4282,13 @@ private:
                  {
                      // do nothing
                  } break;
@@ -133877,7 +134652,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
              case SERVER_TASK_TYPE_METRICS:
                  {
                      int n_processing_slots = 0;
-@@ -3892,6 +4680,26 @@ private:
+@@ -3892,6 +4686,26 @@ private:
          }
  #endif
  
@@ -133904,7 +134679,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
          // check if all slots are idle
          // a realtime slot waiting for audio has no work, the next audio control task wakes the loop
          {
-@@ -3920,6 +4728,9 @@ private:
+@@ -3920,6 +4734,9 @@ private:
              }
          }
  
@@ -133914,7 +134689,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
          try {
              scoped_timer t(t_pre_decode, n_pre_decode);
              pre_decode();
-@@ -3971,12 +4782,26 @@ private:
+@@ -3971,12 +4788,26 @@ private:
          int32_t off_next = 0;
          int32_t n_batch = llama_n_batch(ctx_tgt);
          for (int32_t off = 0; off < batch.size(); off = off_next) {
@@ -133942,7 +134717,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
                  bool ok = decode(n_batch, off);
  #ifdef DEBUG_TIMINGS
                  llama_synchronize(ctx_tgt);
-@@ -3998,6 +4823,9 @@ private:
+@@ -3998,6 +4829,9 @@ private:
                  break; // stop any further processing
              }
  
@@ -133952,7 +134727,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
              try {
                  scoped_timer t(t_post_decode, n_post_decode);
                  post_decode(n_tokens, off);
-@@ -4007,6 +4835,8 @@ private:
+@@ -4007,6 +4841,8 @@ private:
                  break; // stop any further processing
              }
          }
@@ -133961,7 +134736,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
      }
  
      // realtime conversations (SERVER_TASK_TYPE_REALTIME) drive their own decode loop, see server_realtime_slot
-@@ -4163,6 +4993,7 @@ private:
+@@ -4163,6 +4999,7 @@ private:
  
                  SLT_WRN(slot, "slot context shift, n_keep = %d, n_left = %d, n_discard = %d\n", n_keep, n_left, n_discard);
  
@@ -133969,7 +134744,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
                  slot.mem.seq_rm (slot.id, n_keep            , n_keep + n_discard);
                  slot.mem.seq_add(slot.id, n_keep + n_discard, slot.prompt.tokens.pos_next(), -n_discard);
  
-@@ -4213,14 +5044,61 @@ private:
+@@ -4213,14 +5050,64 @@ private:
              }
  
              generating.push_back(&slot);
@@ -134024,6 +134799,9 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
 -                const int n_draft_max = slot.get_n_draft_max();
 +                // A pending checkpoint replay contains accepted tokens. Let it drain.
 +                int n_draft_max = bypass ? 0 : slot.get_n_draft_max();
++                const int forecast = n_draft_max;
++                if (chonk_union::enabled() && (slot.task->type != SERVER_TASK_TYPE_COMPLETION ||
++                    !chonk_union::eligible(slot,params_base) || wave_active || group_cap > 0)) n_draft_max = 0;
 +                if (wave_cap  >= 0) n_draft_max = std::min(n_draft_max, wave_cap);
 +                if (group_cap >= 0) n_draft_max = std::min(n_draft_max, group_cap);
 +                if (wave_active)    n_draft_max = std::min(n_draft_max, wave.draft_cap);
@@ -134032,7 +134810,12 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
  
                  if (n_draft_max > 0) {
                      GGML_ASSERT(slot.can_speculate());
-@@ -4245,7 +5123,9 @@ private:
+@@ -4241,37 +5128,88 @@ private:
+                                 llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id),
+                                 llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id));
+ 
+-                        if (use_ckpt_dft) {
++                        if (use_ckpt_dft && !chonk_union::enabled()) {
                              slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                          }
  
@@ -134041,9 +134824,11 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
 +                        const bool direct = !slot.prompt.tokens.has_mtmd;
 +                        if (!direct) slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
  
-                         const bool spec_reject = slot.use_spec_rejection();
+-                        const bool spec_reject = slot.use_spec_rejection();
++                        const bool spec_reject = !chonk_union::enabled() && slot.use_spec_rejection();
  
-@@ -4254,24 +5134,72 @@ private:
+                         common_speculative_get_draft_params(spec.get(), slot.id) = {
+                             /* .drafting = */ true,
                              /* .n_max    = */ n_draft_max,
                              /* .pos0     = */ slot.prompt.tokens.pos_next(),
                              /* .id_last  = */ slot.sampled,
@@ -134055,6 +134840,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
                              /* .seed     = */ slot.task->params.sampling.seed,
                          };
 -
++                        if (chonk_union::enabled()) common_speculative_get_draft_params(spec.get(),slot.id).forecast_room = forecast;
 +                        common_speculative_get_draft_params(spec.get(), slot.id).grammar =
 +                                !common_grammar_value(slot.task->params.sampling.grammar).empty();
 +
@@ -134118,7 +134904,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
          }
  
          // make checkpoints if needed
-@@ -4279,7 +5207,19 @@ private:
+@@ -4279,7 +5217,20 @@ private:
              auto & draft = slot.spec_draft;
              auto & ckpt  = slot.spec_ckpt;
  
@@ -134136,10 +134922,11 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
 +                }
 +            }
 +            slot.stats.n_draft_tokens += draft.size() + (batch.sibling >= 0);
++            if (chonk_union::enabled()) return;
  
              // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
              const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
-@@ -4303,12 +5243,15 @@ private:
+@@ -4303,12 +5254,15 @@ private:
                     (ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_dft));
  
                  if (use_ckpt_tgt) {
@@ -134158,7 +134945,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
  
                      SLT_DBG(slot, "created speculative checkpoint (pos_min = %d, pos_max = %d, n_tokens = %d, size = %.3f MiB, draft = %.3f MiB)\n",
                              ckpt.pos_min, ckpt.pos_max, slot.prompt.n_tokens(),
-@@ -4317,11 +5260,30 @@ private:
+@@ -4317,11 +5271,30 @@ private:
                  }
  
                  if (use_ckpt_dft) {
@@ -134189,7 +134976,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
          // update the batch with the sampled/drafted tokens
          iterate(generating, [&](server_slot & slot) {
              slot.handle_last_sampled_token(batch);
-@@ -4334,12 +5296,57 @@ private:
+@@ -4334,12 +5307,57 @@ private:
          auto & alora_scale       = batch.alora_scale;
          auto & alora_disabled_id = batch.alora_disabled_id;
  
@@ -134249,7 +135036,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
                      return; // batch is full, skip remaining slots
                  }
  
-@@ -4387,6 +5394,24 @@ private:
+@@ -4387,6 +5405,24 @@ private:
  
                  // this slot still has a prompt to be processed
                  if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_STARTED) {
@@ -134274,7 +135061,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
                      const auto & input_tokens = slot.task->tokens;
  
                      // used to determine the number of tokens added to the batch for the current slot
-@@ -4395,6 +5420,15 @@ private:
+@@ -4395,6 +5431,15 @@ private:
                      // TODO: maybe move branch to outside of this loop in the future
                      if (slot.state == SLOT_STATE_STARTED) {
                          slot.stats.update_prompt_start();
@@ -134290,7 +135077,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
  
                          slot.state = SLOT_STATE_PROCESSING_PROMPT;
  
-@@ -4827,8 +5861,47 @@ private:
+@@ -4827,8 +5872,47 @@ private:
  
                      const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
  
@@ -134339,7 +135126,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
                          // get next token to process
                          llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                          if (cur_tok == LLAMA_TOKEN_NULL) {
-@@ -4869,35 +5942,8 @@ private:
+@@ -4869,35 +5953,8 @@ private:
                          slot.set_batch_span(batch, slot.prompt.n_tokens());
                          slot.prompt.tokens.push_back(cur_tok);
  
@@ -134377,7 +135164,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
                          }
                      }
  
-@@ -4937,6 +5983,11 @@ private:
+@@ -4937,6 +5994,11 @@ private:
                          }
                      }
  
@@ -134389,7 +135176,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
                      const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
                      const auto pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
  
-@@ -4959,14 +6010,33 @@ private:
+@@ -4959,14 +6021,33 @@ private:
                      // note: we create the checkpoint before calling llama_decode(), so the current batch is not
                      //       yet processed and therefore it is not part of the checkpoint.
                      if (do_checkpoint) {
@@ -134423,7 +135210,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
          }
      }
  
-@@ -5097,9 +6167,147 @@ private:
+@@ -5097,9 +6178,147 @@ private:
          victim->state         = SLOT_STATE_PREEMPTED;
          victim->preempt_epoch = n_slot_release;
  
@@ -134571,7 +135358,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
      // returns true = success ; false = retry with smaller batch size
      // throw std::runtime_error on fatal error
      bool decode(int32_t & n_batch, int32_t off) {
-@@ -5135,11 +6343,53 @@ private:
+@@ -5135,11 +6354,60 @@ private:
  
          // yield to the queue, so we can still handle metrics tasks while decoding
          // note: the sync is done here too, so that the wait is also covered by the yield
@@ -134579,6 +135366,13 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
 +        const int64_t t_dec_entry = prof_on ? ggml_time_us() : 0;
 +        int64_t dt_proc_us = 0, dt_sync_us = 0, dt_catchup_us = 0;
          int ret = 0;
++        if (chonk_union::enabled() && slots.size() == 1 && !slots[0].spec_draft.empty()) {
++            auto & slot = slots[0];
++            chonk_union::require(!off && batch.size() == batch.view.size() && batch.sibling < 0);
++            slot.spec_verified = common_speculative_union_verify(spec.get(),batch.view,slot.smpl);
++            metrics_post_decode(off,batch.view.size(),has_output);
++            return true;
++        }
          queue_tasks.yield_to_queue([&]() {
 -            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
 +            const int64_t t0 = prof_on ? ggml_time_us() : 0;
@@ -134626,7 +135420,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
              }
          });
  
-@@ -5157,27 +6407,11 @@ private:
+@@ -5157,27 +6425,11 @@ private:
              }
  
              {
@@ -134659,7 +135453,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
  
                      for (auto & slot : slots) {
                          if (slot.is_processing()) {
-@@ -5213,9 +6447,13 @@ private:
+@@ -5213,9 +6465,13 @@ private:
          //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
          if (spec) {
              bool ok = true;
@@ -134673,7 +135467,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
  
              if (!ok) {
                  SRV_ERR("%s", "failed to process speculative batch\n");
-@@ -5224,6 +6462,43 @@ private:
+@@ -5224,6 +6480,43 @@ private:
                  throw std::runtime_error("failed to process speculative batch");
              }
          }
@@ -134717,7 +135511,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
  
          // handle `n_cmpl > 1` tasks - when the main prompt is processed, activate all child tasks too
          for (auto & slot : slots) {
-@@ -5259,9 +6534,13 @@ private:
+@@ -5259,9 +6552,13 @@ private:
              return idx >= off && idx < off + n_batch_tokens;
          };
  
@@ -134733,7 +135527,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
              for (auto & i : slot.spec_i_batch) {
                  if (!is_inside_view(i)) {
                      throw std::runtime_error(string_format("speculative batch index %d is not inside the current sub-batch [%d, %d)", i, off, off + n_batch_tokens));
-@@ -5276,7 +6555,8 @@ private:
+@@ -5276,7 +6573,8 @@ private:
  
          iterate(slots, [&](server_slot & slot) {
              // optionally send prompt processing progress
@@ -134743,7 +135537,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
                  if (slot.task->params.stream && slot.task->params.return_progress) {
                      send_partial_response(slot, {}, true);
                  }
-@@ -5314,8 +6594,10 @@ private:
+@@ -5314,8 +6612,10 @@ private:
  
                  // prompt evaluated for next-token prediction
                  slot.state = SLOT_STATE_GENERATING;
@@ -134754,7 +135548,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
                      common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
                  }
              } else if (slot.state != SLOT_STATE_GENERATING) {
-@@ -5330,10 +6612,13 @@ private:
+@@ -5330,14 +6630,18 @@ private:
              const int tok_idx = slot.i_batch - off;
  
              llama_token id;
@@ -134768,7 +135562,12 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
  
              slot.i_batch = -1;
  
-@@ -5348,6 +6633,80 @@ private:
+             common_sampler_accept(slot.smpl.get(), id, true);
++            if (chonk_union::enabled()) common_speculative_union_settle(spec.get(),!llama_vocab_is_eog(vocab,id),0);
+ 
+             // here we have synchronized the llama_context (due to the sampling above), so we can do time measurement
+             const int64_t t_now = ggml_time_us();
+@@ -5348,6 +6652,80 @@ private:
                  slot.stats.update_prompt_last();
                  slot.t_print_last = t_now;
                  slot.n_gen_last = 0;
@@ -134849,7 +135648,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
              }
  
              slot.stats.update_gen_last();
-@@ -5362,6 +6721,7 @@ private:
+@@ -5362,6 +6740,7 @@ private:
              }
  
              if (!process_token(result, slot)) {
@@ -134857,7 +135656,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
                  // release slot because of stop condition
                  slot.print_timings();
                  send_final_response(slot);
-@@ -5369,6 +6729,7 @@ private:
+@@ -5369,6 +6748,7 @@ private:
  
                  return;
              }
@@ -134865,7 +135664,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
  
              slot.print_timings_tg();
          });
-@@ -5380,6 +6741,7 @@ private:
+@@ -5380,6 +6760,7 @@ private:
                  return;
              }
  
@@ -134873,7 +135672,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
              // save the original draft size
              const size_t n_draft = slot.spec_draft.size();
  
-@@ -5387,10 +6749,19 @@ private:
+@@ -5387,10 +6768,19 @@ private:
  
              // batch indices of the draft tokens, used to get the token probabilities below
              auto spec_i_batch = std::move(slot.spec_i_batch);
@@ -134885,16 +135684,16 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
              {
 -                common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
 +                // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
-+                const bool use_ckpt_tgt =
++                const bool use_ckpt_tgt = !chonk_union::enabled() && (
 +                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-+                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
++                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt)));
 +
 +                const bool tree = batch.sibling >= 0;
 +                common_sampler_ptr smpl_save(use_ckpt_tgt || tree ? common_sampler_clone(slot.smpl.get()) : nullptr);
  
                  GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
                  GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
-@@ -5399,8 +6770,18 @@ private:
+@@ -5399,8 +6789,21 @@ private:
                  // drafters that fill no distribution fall back here
                  const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
  
@@ -134903,7 +135702,10 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
 +                const int64_t t_v0 = prof_on ? ggml_time_us() : 0;
                  std::vector<llama_token> accepted;
 -                if (!synth_probs.empty()) {
-+                if (tree) {
++                if (chonk_union::enabled()) {
++                    accepted.swap(slot.spec_verified);
++                    chonk_union::require(!accepted.empty() && accepted.size() <= n_draft+1);
++                } else if (tree) {
 +                    accepted = chonk_tree::verify(slot.spec_draft[0], slot.spec_draft[1], batch.sibling,
 +                            [&](int row) {
 +                                const auto id = common_sampler_sample(slot.smpl.get(), ctx_tgt, row);
@@ -134914,7 +135716,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
                      // synthetic acceptance replaces verification entirely, so it comes first
                      accepted = server_sample_and_accept_synth(
                              slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
-@@ -5412,15 +6793,17 @@ private:
+@@ -5412,15 +6815,17 @@ private:
                  } else {
                      accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                  }
@@ -134938,7 +135740,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
  
                  // check for partial draft acceptance
                  if (n_rollback > 0) {
-@@ -5428,9 +6811,57 @@ private:
+@@ -5428,9 +6833,57 @@ private:
                          if (trace > 0) {
                              SLT_INF(slot, "accepted %2zu/%2zu draft tokens (restore checkpoint)\n", accepted.size() - 1, slot.spec_draft.size());
                          }
@@ -134996,7 +135798,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
                          slot.spec_draft = std::move(accepted);
  
                          const auto & ckpt = slot.spec_ckpt;
-@@ -5447,20 +6878,145 @@ private:
+@@ -5447,20 +6900,149 @@ private:
  
                          slot.prompt.tokens.keep_first(ckpt.n_tokens);
                          common_sampler_copy(smpl_save.get(), slot.smpl.get());
@@ -135016,6 +135818,10 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
  
 -                common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
 +                const int64_t t_a0 = prof_on ? ggml_time_us() : 0;
++                if (chonk_union::enabled()) {
++                    common_speculative_union_settle(spec.get(),int(accepted.size())-llama_vocab_is_eog(vocab,accepted.back()),int(accepted.size()));
++                    phase_ledger_step.add_commit(0,0,0,uint32_t(accepted.size()),false);
++                }
 +                common_speculative_accept(spec.get(), slot.id, kept);
 +                if (exspec.count) tune.observe(exspec.active, int(n_draft), int(kept));
 +                if (llama_chonk_spmoe_enabled()) {
@@ -135144,12 +135950,12 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
              const auto ids = std::move(slot.spec_draft);
  
              size_t n_accepted = ids.size() - 1;
-@@ -5490,8 +7046,11 @@ private:
+@@ -5490,8 +7072,11 @@ private:
              slot.sampled = ids.back(); // last accepted token
              SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
  
 -            slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
-+            if (batch.sibling < 0) {
++            if (batch.sibling < 0 && !chonk_union::enabled()) {
 +                slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
 +            }
  
@@ -135157,7 +135963,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
              for (size_t i = 0; i < ids.size(); ++i) {
                  completion_token_output result;
  
-@@ -5505,8 +7064,10 @@ private:
+@@ -5505,8 +7090,10 @@ private:
                  }
  
                  slot.stats.n_gen += 1;
@@ -135168,7 +135974,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
                      slot.print_timings();
                      send_final_response(slot);
                      slot.release();
-@@ -5514,6 +7075,7 @@ private:
+@@ -5514,6 +7101,7 @@ private:
                      return;
                  }
              }
@@ -135176,7 +135982,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
  
              slot.print_timings_tg();
  
-@@ -6300,6 +7862,51 @@ void server_routes::init_routes() {
+@@ -6300,6 +7888,51 @@ void server_routes::init_routes() {
          return res;
      };
  
@@ -135228,7 +136034,7 @@ index 0be126f6c54790ced59d23ecde07b6e21d0e9b81..b67878e7ce6e5a493f04fe4978f7aa2b
      this->get_slots = [this](const server_http_req & req) {
          auto res = create_response();
          if (!params.endpoint_slots) {
-@@ -7832,6 +9439,7 @@ void server_routes::update_cached_responses(bool is_sleeping) {
+@@ -7832,6 +9465,7 @@ void server_routes::update_cached_responses(bool is_sleeping) {
          cached_models  = get_res_models(*meta);
          cached_props   = get_res_props(*meta, params, true);
          cached_metrics = ctx_server.get_metrics();

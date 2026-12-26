@@ -111,7 +111,7 @@ def test_patch_touches_expected_files_once(patch_text: str) -> None:
     }
     assert expected <= set(files), f"Missing from the patch: {sorted(expected - set(files))}"
     new = patch_text.count("\nnew file mode ")
-    assert (len(files) - new, new) == (99, 200), "Update the file counts in README.md and docs/BENCHMARKS.md too"
+    assert (len(files) - new, new) == (99, 202), "Update the file counts in README.md and docs/BENCHMARKS.md too"
 
 
 # --- features that must stay in the engine --------------------------------------------
@@ -319,6 +319,14 @@ FEATURES: dict[str, tuple[str, ...]] = {
         "run_direct",
         "submit_async",
         "CHONK_NVME_SHADOW_PREFETCH",
+    ),
+    "pr15-slot12-amdr-union": (
+        "CHONK_SPEC_UNION",
+        "chonk-spec-union.h",
+        "test-chonk-spec-union",
+        "chonk_union::Round",
+        "common_speculative_union_verify(spec.get()",
+        "common_speculative_union_settle(spec.get()",
     ),
     "slot11-predictive": (
         "CHONK_PREDICTIVE_BUDGET",

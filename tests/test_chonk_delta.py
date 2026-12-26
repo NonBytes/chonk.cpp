@@ -81,15 +81,15 @@ def test_manifest_and_workflow():
     assert SLOT["slot"] == "05" and SLOT["running_added_count"] == 186
     assert SLOT["max_upstream_files"] == SLOT["max_upstream_add"] == SLOT["max_upstream_del"] == 0
     assert set(M["dead_end_policies"]) == {f"DE-{n:03}" for n in range(1, 23)}
-    assert len(M["required_ctests"]) == len(set(M["required_ctests"])) == 49
-    assert len(M["build_targets"]) == len(set(M["build_targets"])) == 46
+    assert len(M["required_ctests"]) == len(set(M["required_ctests"])) == 50
+    assert len(M["build_targets"]) == len(set(M["build_targets"])) == 47
     assert M["slots"][1]["slot"] == "06" and M["slots"][1]["running_added_count"] == 188
     assert M["slots"][2]["slot"] == "07" and M["slots"][2]["running_added_count"] == 192
     for slot in M["slots"]:
         assert set(slot["new_ctests"]) <= set(M["required_ctests"]) & set(M["build_targets"])
     workflow = WORKFLOW.read_text(encoding="ascii")
     delta.workflow(workflow, M)
-    assert "--slot 11 --workflow" in workflow
+    assert "--slot 12 --workflow" in workflow
     assert "python3 scripts/check_chonk_delta.py --manifest scripts/chonk_delta.json" in workflow
 
 
@@ -105,8 +105,9 @@ def test_live_patch_matches_chonk_delta_manifest():
             "b31f5adeed7b4f3750b9edfd595be20334493636569399fb40f829c7aa7cbebf": "08",
             "6484a23e999fd098ef80f137571ff0f29d9e978b723ca947c6a338eb84723be9": "09",
             "d5e9d060ab7eebfe0f5e276fc1d3cace1265c307faf64e0cd100a49e4145f56e": "10",
-        }.get(digest, "11")
-        if slot in ("08", "09", "10", "11"):
+            "eef01eaed760679a3fcc46037bfbcd5ddae9c6662c8366cc845ec0f1c9b09197": "11",
+        }.get(digest, "12")
+        if slot in ("08", "09", "10", "11", "12"):
             check_slot_defaults(PATCH.read_bytes().decode(), slot, ROOT / "chonk_launch.py")
         args = [slot, "--launcher", ROOT / "chonk_launch.py"]
     result = invoke("--patch", PATCH, "--workflow", WORKFLOW, "--slot", *args)
@@ -121,11 +122,16 @@ def test_slot_05_preserves_every_upstream_edit():
         base_repo = Path(llama_src) if llama_src else (ROOT / "llama_src")
         if not llama_src and not (base_repo / ".git").exists():
             pytest.skip("Set CHONK_LLAMA_SRC to verify per-slot upstream line budgets against pinned base")
-        if M["slots"][6]["added_engine_files"][0] in files:
-            prior11 = delta.parse_patch(delta.git("show", "0eb58efd55e02f1537b073c5782c70e28f436b6c:patches/chonk-v2.4.patch", cwd=ROOT))
-            stats = delta.patch_stats(prior11, files, M["upstream_allowlist"], base_repo=base_repo, base_commit=M["base_commit"])
-            delta.check_budget(stats, M["slots"][6])
-            files = prior11
+        for index, parent in ((7, "e495e6c9bbb7d29225f931ef84a037d9652b01c3"),
+                              (6, "0eb58efd55e02f1537b073c5782c70e28f436b6c")):
+            current = M["slots"][index]
+            if current["added_engine_files"][0] not in files:
+                continue
+            prior = delta.parse_patch(delta.git("show", f"{parent}:patches/chonk-v2.4.patch", cwd=ROOT))
+            stats = delta.patch_stats(prior, files, M["upstream_allowlist"],
+                                      base_repo=base_repo, base_commit=M["base_commit"])
+            delta.check_budget(stats, current)
+            files = prior
         slot10_patch = delta.git("show", "0063e30457e177482e2247b82f51ec34b6c47960:patches/chonk-v2.4.patch",
                                  cwd=ROOT)
         prior10 = delta.parse_patch(slot10_patch)
@@ -276,6 +282,39 @@ def test_slot_11_export(tmp_path, plus, minus, error):
     check_slot_export(tmp_path, 6, {"src/llama-moe-cache.cpp": (plus, minus)}, error)
 
 
+def test_slot_12_manifest():
+    prior = MANIFEST.read_bytes().split(b'  "slots": [\n', 1)[1].split(b',\n    {\n      "slot": "12"', 1)[0]
+    assert hashlib.sha256(prior).hexdigest() == "cca1fec3da4750cc9cab6c9ad32ea8a1e411eeb6d85f267af5e2aff2d741acb3"
+    slot = M["slots"][7]
+    assert slot["slot"] == "12" and slot["milestone"] == "v3.0"
+    assert slot["running_added_count"] == 202
+    assert slot["added_engine_files"] == ["common/chonk-spec-union.h", "tests/chonk/test-chonk-spec-union.cpp"]
+    assert slot["new_ctests"] == ["test-chonk-spec-union"]
+    assert slot["flags"] == ["CHONK_SPEC_UNION"] and slot["required_receipts"] == []
+    assert (slot["max_upstream_files"], slot["max_upstream_add"], slot["max_upstream_del"]) == (3, 113, 32)
+    budgets = {
+        "common/speculative.h": {"add": 5, "del": 0},
+        "common/speculative.cpp": {"add": 76, "del": 26},
+        "tools/server/server-context.cpp": {"add": 32, "del": 6},
+    }
+    assert slot["allowed_upstream_paths"] == list(budgets)
+    assert slot["upstream_file_budgets"] == budgets
+
+
+@pytest.mark.parametrize("changes,error", [
+    ({"common/speculative.h": (5, 0), "common/speculative.cpp": (76, 26), "tools/server/server-context.cpp": (32, 6)}, None),
+    ({"common/speculative.h": (6, 0)}, "common/speculative.h: +6/-0"),
+    ({"common/speculative.h": (0, 1)}, "common/speculative.h: +0/-1"),
+    ({"common/speculative.cpp": (77, 0)}, "common/speculative.cpp: +77/-0"),
+    ({"common/speculative.cpp": (0, 27)}, "common/speculative.cpp: +0/-27"),
+    ({"tools/server/server-context.cpp": (33, 0)}, "tools/server/server-context.cpp: +33/-0"),
+    ({"tools/server/server-context.cpp": (0, 7)}, "tools/server/server-context.cpp: +0/-7"),
+    ({"src/llama-context.cpp": (1, 0)}, "disallowed ['src/llama-context.cpp']"),
+])
+def test_slot_12_export(tmp_path, changes, error):
+    check_slot_export(tmp_path, 7, changes, error)
+
+
 def slot_patch(index):
     slots = M["slots"][1:index + 1]
     flags = [flag for slot in slots for flag in slot["flags"]]
@@ -298,7 +337,7 @@ def check_slot_export(tmp_path, index, changes, error):
         assert error in result.stderr
     else:
         assert f"PASS slot {slot['slot']}: 99 upstream, {slot['running_added_count']} added" in result.stdout
-        if slot["slot"] in ("08", "09", "10", "11"):
+        if slot["slot"] in ("08", "09", "10", "11", "12"):
             check_slot_defaults(after, slot["slot"])
 
 
@@ -310,6 +349,7 @@ def check_slot_defaults(patch, slot, launcher=None):
 
 @pytest.mark.parametrize("index,flag", [
     (3, "CHONK_HOST_RESERVATIONS"), (4, "CHONK_TIER_ENGINE"), (5, "CHONK_PREFILL_TIER"), (6, "CHONK_PREDICTIVE_BUDGET"),
+    (7, "CHONK_SPEC_UNION"),
 ])
 @pytest.mark.parametrize("source", ["registry", "engine", "launcher"])
 def test_slot_default_on(tmp_path, index, flag, source):
