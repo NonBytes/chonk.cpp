@@ -394,7 +394,7 @@ def test_roadmap_doc_clean_and_readme_links_valid() -> None:
     assert "09d3048" not in readme, "Stale 09d3048 reference found in README.md"
     assert "865.6" not in readme, "Stale 865.6 reference found in README.md"
     assert "5090ef2882aa8c665218b633b840ef48afd186c0" in readme
-    assert "a8aef29c3d49c530bb00b83b593d05876d601e94" in readme
+    assert "77234b265cec72d780de0bee51626a6a0c5a34c8" in readme
     assert "2f2ac13" in readme
     assert "scripts/install.sh" in readme
     assert "scripts/install.ps1" in readme
@@ -452,7 +452,7 @@ def test_release_workflow_engine_p0_p1_gates() -> None:
 
     raw = WORKFLOW_PATH.read_text(encoding="utf-8")
     data = yaml.safe_load(raw)
-    assert data["env"]["CHONK_ENGINE_COMMIT"] == "a8aef29c3d49c530bb00b83b593d05876d601e94"
+    assert data["env"]["CHONK_ENGINE_COMMIT"] == "77234b265cec72d780de0bee51626a6a0c5a34c8"
     for legacy in ("use_v2_0", "apply_v2", "v1.1"):
         assert legacy not in raw, f"Legacy build mode left in the release workflow: {legacy}"
 

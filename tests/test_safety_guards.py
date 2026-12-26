@@ -68,6 +68,105 @@ def _plan(model: Path, draft: Path | None = None, tier: str = "24GB") -> cl.Laun
 # RAM preflight
 # ---------------------------------------------------------------------------
 
+@pytest.mark.parametrize("os_name,margin", [("windows", 8), ("linux", 4)])
+def test_host_pin_ceiling_before_live_charges(os_name, margin):
+    sample = cl.HostReservationSample(64 * GIB, 48 * GIB, 0, live_pin_bytes=GIB, commit_available_bytes=48 * GIB)
+    for override, expected in ((None, (32 - margin) * GIB), (36 * GIB, 32 * GIB), (19 * GIB + 1, 19 * GIB + 1)):
+        for devices in (0, 1, 2, 3):
+            result = cl.compute_host_reservation_plan(
+                sample, os_name=os_name, devices=devices, pin_budget_bytes=override,
+            )
+            ceiling = expected // max(1, devices)
+            assert result["pin_ceiling_bytes"] == ceiling
+            assert result["grantable_bytes"] == ceiling - GIB
+
+
+@pytest.mark.parametrize("os_name,margin", [("windows", 8), ("linux", 4)])
+@pytest.mark.parametrize("offset", [-1, 0, 1, 2 * GIB - 1, 2 * GIB])
+def test_host_reservation_floor_and_optional_work(os_name, margin, offset):
+    sample = cl.HostReservationSample(64 * GIB, margin * GIB + offset, 250, commit_available_bytes=48 * GIB)
+    result = cl.compute_host_reservation_plan(sample, os_name=os_name)
+    assert result["slack_bytes"] == offset
+    assert result["grantable_bytes"] == max(0, offset)
+    assert result["optional_allowed"] is (offset >= 2 * GIB)
+
+
+@pytest.mark.parametrize("changes", [
+    {"age_ms": 251}, {"age_ms": None}, {"available_bytes": None}, {"total_ram_bytes": None},
+    {"commit_available_bytes": None}, {"segments": (cl.HostMemoryAxis(4 * GIB), cl.HostMemoryAxis(None))},
+])
+def test_host_reservation_requires_fresh_telemetry(changes):
+    values = dict(total_ram_bytes=64 * GIB, available_bytes=48 * GIB, age_ms=250, commit_available_bytes=48 * GIB)
+    sample = cl.HostReservationSample(**{**values, **changes})
+    result = cl.compute_host_reservation_plan(sample, os_name="windows")
+    assert not result["telemetry_valid"]
+    assert result["grantable_bytes"] == result["chunk_bytes"] == 0
+    assert not result["optional_allowed"]
+
+
+@pytest.mark.parametrize("changes,expected", [
+    ({"physical_debt_bytes": 39 * GIB}, GIB),
+    ({"commit_debt_bytes": 40 * GIB + 1}, -1),
+    ({"segments": (cl.HostMemoryAxis(4 * GIB), cl.HostMemoryAxis(2 * GIB + 1, GIB))}, 1),
+    ({"working_set": cl.HostMemoryAxis(20, 3)}, 17),
+    ({"physical_debt_bytes": (1 << 64) - 1}, -(1 << 63)),
+])
+def test_host_reservation_tightest_axis(changes, expected):
+    sample = cl.HostReservationSample(64 * GIB, 48 * GIB, 0, commit_available_bytes=48 * GIB, **changes)
+    result = cl.compute_host_reservation_plan(sample, os_name="windows")
+    assert result["slack_bytes"] == expected
+    assert result["grantable_bytes"] == max(0, expected)
+
+
+def test_host_pin_ceiling_is_separate_from_memory_pressure():
+    sample = cl.HostReservationSample(64 * GIB, 48 * GIB, 0, live_pin_bytes=GIB)
+    result = cl.compute_host_reservation_plan(sample, os_name="linux", pin_budget_bytes=GIB + 1)
+    assert result["slack_bytes"] == 44 * GIB
+    assert result["pin_slack_bytes"] == result["grantable_bytes"] == 1
+    assert result["optional_allowed"]
+    result = cl.compute_host_reservation_plan(sample, os_name="linux", pin_budget_bytes=GIB - 1)
+    assert result["pin_slack_bytes"] == -1
+    assert result["grantable_bytes"] == 0
+
+
+@pytest.mark.parametrize("slack,stride,expected", [(16, 17, 0), (35, 17, 34), (GIB, 3 * 1024**2, 510 * 1024**2)])
+def test_host_reservation_whole_stride_chunks(slack, stride, expected):
+    sample = cl.HostReservationSample(64 * GIB, 4 * GIB + slack, 0)
+    result = cl.compute_host_reservation_plan(sample, os_name="linux", stride_bytes=stride)
+    assert result["chunk_bytes"] == expected
+
+
+@pytest.mark.parametrize("offset,direct,spill", [
+    (-1, None, False), (0, None, False), (1, None, True), (1, "0", False), (-1, "1", True),
+])
+def test_host_reservation_spill_boundary(offset, direct, spill):
+    sample = cl.HostReservationSample(64 * GIB, 20 * GIB, 0, mapped_bytes=24 * GIB + offset)
+    assert cl.compute_host_reservation_plan(sample, os_name="linux", direct_io=direct)["will_spill_nvme"] is spill
+
+
+def test_host_reservation_plan_inspection_is_additive(tmp_path, monkeypatch):
+    monkeypatch.delenv("CHONK_HOST_RESERVATIONS", raising=False)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2,4")
+    monkeypatch.setenv("LLAMA_MOE_CACHE_DIRECT_IO", "0")
+    monkeypatch.setenv("CHONK_PIN_BUDGET_GIB", "4")
+    monkeypatch.delenv("LLAMA_MOE_PIN_RESERVE_MIB", raising=False)
+    plan = cl.create_launch_plan(
+        bin_dir=tmp_path, model=tmp_path / "NemoChonk.gguf", os_override="linux", dry_run=True,
+        vram_tier="24GB", pin_budget_gib=36,
+    )
+    ordinary = cl.plan_to_dict(plan)
+    assert "host_reservation" not in ordinary and "CHONK_HOST_RESERVATIONS" not in ordinary["env"]
+    assert ordinary["env"]["CHONK_PIN_BUDGET_GIB"] == "36"
+    sample = cl.HostReservationSample(64 * GIB, 20 * GIB, 0, mapped_bytes=24 * GIB + 1)
+    inspected = cl.plan_to_dict(plan, host_sample=sample)
+    diagnostic = inspected.pop("host_reservation")
+    assert diagnostic["pin_ceiling_bytes"] == diagnostic["grantable_bytes"] == 16 * GIB
+    assert not diagnostic["will_spill_nvme"]
+    monkeypatch.setenv("LLAMA_MOE_PIN_RESERVE_MIB", "6144")
+    assert cl.plan_to_dict(plan, host_sample=sample)["host_reservation"]["grantable_bytes"] == 14 * GIB
+    assert ordinary == inspected == cl.plan_to_dict(plan)
+
+
 def test_read_mem_available_from_fake_meminfo(tmp_path: Path) -> None:
     meminfo = tmp_path / "meminfo"
     meminfo.write_text(

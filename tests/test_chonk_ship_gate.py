@@ -58,8 +58,10 @@ def evidence(gain=1.04, strata_tps=120):
                                  cold_novel_geomean=100 * gain))
     manifest = gate.MANIFEST.read_bytes()
     inventory = json.loads(manifest)
-    t0 = dict(slot="07", manifest_sha256=hashlib.sha256(manifest).hexdigest(), hygiene_passed=True,
-              added=192, upstream=99, required_ctests=inventory["required_ctests"],
+    slot = inventory["slots"][-1]
+    t0 = dict(slot=slot["slot"], manifest_sha256=hashlib.sha256(manifest).hexdigest(), hygiene_passed=True,
+              added=slot["running_added_count"], upstream=len(inventory["upstream_allowlist"]),
+              required_ctests=inventory["required_ctests"],
               build_targets=inventory["build_targets"],
               mutation=dict(passed=True, valid=40, killed=34, survived=6,
                             critical_valid=4, critical_killed=4, uncovered=[]))

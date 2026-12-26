@@ -2363,6 +2363,96 @@ def plan_nvme(
     return env, notes
 
 
+@dataclass(frozen=True)
+class HostMemoryAxis:
+    available_bytes: int | None
+    debt_bytes: int = 0
+
+
+@dataclass(frozen=True)
+class HostReservationSample:
+    total_ram_bytes: int | None
+    available_bytes: int | None
+    age_ms: int | None
+    mapped_bytes: int = 0
+    live_pin_bytes: int = 0
+    physical_debt_bytes: int = 0
+    commit_available_bytes: int | None = None
+    commit_debt_bytes: int = 0
+    segments: tuple[HostMemoryAxis, ...] = ()
+    working_set: HostMemoryAxis | None = None
+
+
+def compute_host_reservation_plan(
+    sample: HostReservationSample, *, os_name: str, devices: int = 1, pin_budget_bytes: int | None = None,
+    direct_io: str | None = None, stride_bytes: int = 1, margin_bytes: int = 0,
+) -> dict[str, int | bool]:
+    windows = os_name == "windows"
+    margin = max(margin_bytes, (8 if windows else 4) * GIB)
+    half = max(0, sample.total_ram_bytes or 0) // 2
+    budget = max(0, half - margin)
+    if pin_budget_bytes is not None and pin_budget_bytes > 0:
+        budget = min(half, pin_budget_bytes)
+    ceiling = budget // max(1, devices)
+    available = sample.available_bytes
+    axes = [(HostMemoryAxis(available, sample.physical_debt_bytes), margin)]
+    if windows or sample.commit_available_bytes is not None:
+        axes.append((HostMemoryAxis(sample.commit_available_bytes, sample.commit_debt_bytes), 8 * GIB if windows else 0))
+    if sample.working_set is not None:
+        axes.append((sample.working_set, 0))
+    axes.extend((segment, GIB if windows else 0) for segment in sample.segments)
+
+    def signed(value: int) -> int:
+        return max(-(1 << 63), min((1 << 63) - 1, value))
+
+    valid = half > 0 and sample.age_ms is not None and 0 <= sample.age_ms <= 250 and sample.live_pin_bytes >= 0
+    limits = []
+    for axis, reserve in axes:
+        if axis.available_bytes is None or axis.available_bytes < 0 or axis.debt_bytes < 0:
+            valid = False
+        else:
+            limits.append(axis.available_bytes - reserve - axis.debt_bytes)
+    slack = signed(min(limits)) if valid else 0
+    pin_slack = signed(ceiling - sample.live_pin_bytes)
+    grant = max(0, min(slack, pin_slack))
+    chunk = min(grant, 512 * 1024**2)
+    spill = sample.mapped_bytes > 0 and direct_io != "0" and (
+        direct_io == "1" or (available is not None and available > 0 and 5 * sample.mapped_bytes > 6 * available)
+    )
+    return {
+        "pin_ceiling_bytes": ceiling,
+        "telemetry_valid": valid,
+        "slack_bytes": slack,
+        "pin_slack_bytes": pin_slack,
+        "grantable_bytes": grant,
+        "chunk_bytes": chunk // stride_bytes * stride_bytes if stride_bytes > 0 else 0,
+        "optional_allowed": slack >= 2 * GIB and grant > 0,
+        "will_spill_nvme": spill,
+    }
+
+
+def host_reservation_diagnostics(plan: LaunchPlan, sample: HostReservationSample) -> dict[str, int | bool]:
+    mask = plan.env.get("CUDA_VISIBLE_DEVICES", "")
+    devices = sum(bool(device.strip()) for device in mask.split(","))
+
+    def setting(name: str) -> str:
+        return plan.env.get(name, os.environ.get(name, "")).strip()
+
+    try:
+        budget = float(setting("CHONK_PIN_BUDGET_GIB")) * GIB
+    except ValueError:
+        budget = 0
+    try:
+        margin = int(setting("LLAMA_MOE_PIN_RESERVE_MIB")) * 1024**2
+    except ValueError:
+        margin = 0
+    return compute_host_reservation_plan(
+        sample, os_name=plan.os_name, devices=devices, margin_bytes=margin,
+        direct_io=setting("LLAMA_MOE_CACHE_DIRECT_IO"),
+        pin_budget_bytes=int(budget) if math.isfinite(budget) and budget > 0 else None,
+    )
+
+
 def plan_pin_budget(gib: float | None, profile: TierProfile, load_mode: str) -> tuple[dict[str, str], list[str]]:
     """Env and notes for --pin-budget-gib. The engine only pins the experts of a file in place with -lm auto."""
     if gib is None:
@@ -3982,6 +4072,7 @@ def plan_to_dict(
     *,
     decision: EngineDecision | None = None,
     include_engine: bool = False,
+    host_sample: HostReservationSample | None = None,
 ) -> dict[str, Any]:
     if isinstance(plan, NativePlan):
         return native_plan_to_dict(plan)
@@ -4004,6 +4095,8 @@ def plan_to_dict(
         payload["notes"] = list(plan.notes)
     if plan.residency is not None:
         payload["residency"] = asdict(plan.residency)
+    if host_sample is not None:
+        payload["host_reservation"] = host_reservation_diagnostics(plan, host_sample)
     if decision is not None and (include_engine or decision.selected == "cuda-native"):
         payload["engine"] = decision.selected
         payload["engine_requested"] = decision.requested

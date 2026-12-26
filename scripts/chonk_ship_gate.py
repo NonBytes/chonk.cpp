@@ -99,7 +99,9 @@ def check_t0(t0):
     require(t0["manifest_sha256"] == hashlib.sha256(raw).hexdigest(), "STALE_MANIFEST")
     manifest = load_json(raw)
     slot = manifest["slots"][-1]
-    require(t0["slot"] == slot["slot"] == "07" and t0["hygiene_passed"] is True, "T0_HYGIENE")
+    require(isinstance(t0["slot"], str) and t0["slot"] == slot["slot"]
+            and slot["slot"].isdigit() and int(slot["slot"]) >= 7
+            and t0["hygiene_passed"] is True, "T0_HYGIENE")
     require(aba.count(t0, "upstream") == len(manifest["upstream_allowlist"])
             and aba.count(t0, "added") == slot["running_added_count"], "T0_COUNTS")
     for name in ("required_ctests", "build_targets"):

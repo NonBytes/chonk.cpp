@@ -43,8 +43,8 @@ def baseline():
     return upstream + "".join(block(p, profile if p == delta.TURBO else "added") for p in M["baseline_added_paths"])
 
 
-def candidate():
-    names = set(M["dead_end_defaults_off"]) | M["veto_refs"].keys() | {SWITCH}
+def candidate(*flags):
+    names = set(M["dead_end_defaults_off"]) | M["veto_refs"].keys() | {SWITCH, *flags}
     entries = [entry(name) for name in sorted(names)]
     entries.extend(f'CHONK_DEAD_END_POLICY("{ref}", "{policy}", "off")'
                    for policy, ref in M["registry_policies"].items())
@@ -81,14 +81,15 @@ def test_manifest_and_workflow():
     assert SLOT["slot"] == "05" and SLOT["running_added_count"] == 186
     assert SLOT["max_upstream_files"] == SLOT["max_upstream_add"] == SLOT["max_upstream_del"] == 0
     assert set(M["dead_end_policies"]) == {f"DE-{n:03}" for n in range(1, 23)}
-    assert len(set(M["required_ctests"])) == 45
-    assert len(set(M["build_targets"])) == 42
+    assert len(set(M["required_ctests"])) == 46
+    assert len(set(M["build_targets"])) == 43
     assert M["slots"][1]["slot"] == "06" and M["slots"][1]["running_added_count"] == 188
     assert M["slots"][2]["slot"] == "07" and M["slots"][2]["running_added_count"] == 192
     for slot in M["slots"]:
         assert set(slot["new_ctests"]) <= set(M["required_ctests"]) & set(M["build_targets"])
     workflow = WORKFLOW.read_text(encoding="ascii")
     delta.workflow(workflow, M)
+    assert "--slot 08 --workflow" in workflow
     assert "python3 scripts/check_chonk_delta.py --manifest scripts/chonk_delta.json" in workflow
 
 
@@ -100,7 +101,8 @@ def test_live_patch_matches_chonk_delta_manifest():
         slot = {
             "8a2d0c1d2bd21e2897acaf0cc7bda544d7ee26b422c7e11ec2b75a972effaf52": "05",
             "79df2ddc3368ec4095f87a00ffb4b8fdba330aa16f8bc82753e665e7804a6745": "06",
-        }.get(digest, "07")
+            "34846b53ab1272a7020d0e452b2431f20f33c80e78acd629eea57ba711fb0459": "07",
+        }.get(digest, "08")
         args = [slot, "--launcher", ROOT / "chonk_launch.py"]
     result = invoke("--patch", PATCH, "--workflow", WORKFLOW, "--slot", *args)
     assert result.returncode == 0, result.stderr
@@ -114,6 +116,13 @@ def test_slot_05_preserves_every_upstream_edit():
         base_repo = Path(llama_src) if llama_src else (ROOT / "llama_src")
         if not llama_src and not (base_repo / ".git").exists():
             pytest.skip("Set CHONK_LLAMA_SRC to verify per-slot upstream line budgets against pinned base")
+        if M["slots"][3]["added_engine_files"][0] in files:
+            prior = delta.parse_patch(delta.git("show", "de4c9e76b825caeae57fcafca5b624a4b3f5a5d7:patches/chonk-v2.4.patch",
+                                               cwd=ROOT))
+            stats = delta.patch_stats(prior, files, M["upstream_allowlist"],
+                                      base_repo=base_repo, base_commit=M["base_commit"])
+            delta.check_budget(stats, M["slots"][3])
+            files = prior
         previous = delta.parse_patch(delta.git("show", "38a9f9f969bc4e85d787e03242d32bed274d15a2:patches/chonk-v2.4.patch",
                                               cwd=ROOT))
         stats = delta.patch_stats(previous, files, M["upstream_allowlist"],
@@ -123,6 +132,48 @@ def test_slot_05_preserves_every_upstream_edit():
     edits = {path: file.edits for path, file in files.items() if not file.added}
     digest = hashlib.sha256(json.dumps(edits, sort_keys=True).encode()).hexdigest()
     assert digest == M["baseline_upstream_sha256"]
+
+
+def test_slot_08_manifest():
+    previous = MANIFEST.read_bytes().split(b'  "slots": [\n', 1)[1].split(b',\n    {\n      "slot": "08"', 1)[0]
+    assert hashlib.sha256(previous).hexdigest() == "376fac0386f469866f472e92e8d9a1ce3f18f6ce865d136a12b2f31bc5034ab3"
+    slot = M["slots"][3]
+    assert slot["slot"] == "08" and slot["milestone"] == "v3.0"
+    assert slot["running_added_count"] == 194
+    assert slot["added_engine_files"] == ["src/chonk/host-reservation.h", "tests/chonk/test-chonk-host-reservation.cpp"]
+    assert slot["new_ctests"] == ["test-chonk-host-reservation"]
+    assert slot["flags"] == ["CHONK_HOST_RESERVATIONS"] and slot["required_receipts"] == []
+    assert (slot["max_upstream_files"], slot["max_upstream_add"], slot["max_upstream_del"]) == (2, 85, 20)
+    assert slot["allowed_upstream_paths"] == ["src/llama-model.cpp", "src/llama-moe-cache.cpp"]
+
+
+@pytest.mark.parametrize("model,cache,third,error", [
+    ((31, 6), (54, 14), False, None),
+    ((32, 0), (0, 0), False, "src/llama-model.cpp: +32/-0"),
+    ((0, 0), (55, 0), False, "src/llama-moe-cache.cpp: +55/-0"),
+    ((0, 7), (0, 0), False, "src/llama-model.cpp: +0/-7"),
+    ((0, 0), (0, 15), False, "src/llama-moe-cache.cpp: +0/-15"),
+    ((1, 0), (1, 0), True, "disallowed ['src/llama-context.cpp']"),
+])
+def test_slot_08_export(tmp_path, model, cache, third, error):
+    prior = "".join(block(path) for slot in M["slots"][1:3] for path in slot["added_engine_files"])
+    slot = M["slots"][3]
+    before = candidate() + prior
+    after = candidate(*slot["flags"]) + prior + "".join(block(path) for path in slot["added_engine_files"])
+    for path, (added, deleted) in (("src/llama-model.cpp", model), ("src/llama-moe-cache.cpp", cache),
+                                   ("src/llama-context.cpp", (int(third), 0))):
+        original = block(path, added=False)
+        before = before.replace(original, block(path, "after\n" + "old\n" * deleted, False))
+        after = after.replace(original, block(path, "after\n" + "new\n" * added, False))
+    base, head = tmp_path / "07.patch", tmp_path / "08.patch"
+    base.write_text(before, encoding="ascii", newline="\n")
+    head.write_text(after, encoding="ascii", newline="\n")
+    result = invoke("--slot", "08", "--base-patch", base, "--patch", head, "--workflow", WORKFLOW)
+    assert result.returncode == int(error is not None), result.stderr
+    if error:
+        assert error in result.stderr
+    else:
+        assert "PASS slot 08: 99 upstream, 194 added" in result.stdout
 
 
 def test_clean_export(tmp_path):
