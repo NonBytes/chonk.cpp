@@ -78,7 +78,7 @@ def run(tmp_path, patch=None, launcher='env = {"CHONK_SAMPLE": "1"}', workflow=N
 def test_manifest_and_workflow():
     assert M["schema_version"] == 1
     assert M["base_commit"] == "5090ef2882aa8c665218b633b840ef48afd186c0"
-    assert M["baseline_tag"] == "staging-pr6-04c4aaa9"
+    assert M["baseline_tag"] == "public-1fba03f-04c4aaa9"
     assert M["upstream_allowlist"] == sorted(set(M["upstream_allowlist"]))
     assert len(M["upstream_allowlist"]) == 99
     assert len(set(M["baseline_added_paths"])) == M["baseline_added_count"] == 183

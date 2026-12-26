@@ -100,13 +100,13 @@ Start without a draft. Verifying draft tokens can require extra expert uploads e
 
 ### GLM-5.4, DeepSeek-V4.1-Flash and large MoE models
 
-This staging checkout supports Ling-3.3-flash text inference (`bailingmoe3`). Run `python3 chonk_launch.py --bin-dir llama_src/build/bin run ling33` from the checkout for the 14-shard pack. With the staging CLI, the equivalent is `chonk run ling33`. Add `--force-draft` for DSpark. See [supported models](../README.md#supported-models) for sizes and checksums. The published v2.4.2 installer predates this support.
+This checkout supports Ling-3.3-flash text inference (`bailingmoe3`). Run `python3 chonk_launch.py --bin-dir llama_src/build/bin run ling33` from the checkout for the 14-shard pack, or `chonk run ling33` once installed. Add `--force-draft` for DSpark. See [supported models](../README.md#supported-models) for sizes and checksums. The published v2.4.2 installer predates this support.
 
 The launcher also recognizes GLM-5.4 (`glm-loop`), GLM-5.3-Flash (`glm5-next`), NemoChonk-Flash-422B, DeepSeek-V4.1-Flash (`deepseek41`), MiniMax-M3, Kimi-K3.1, Step-3.5 and Mistral-Large-4.
 
 For large MoEs on CUDA, the launcher uses the expert cache unless the GGUF layout shows that the model fits in VRAM. With automatic memory selection, it maps the file (`-lm auto`) above 0.75x free RAM and enables direct NVMe reads for missing experts above 1.2x free RAM. Hy4.1-flash excludes the lazily mapped Engram shard from its pinned-memory calculation.
 
-HostTier caches experts in system RAM. It defaults to off in v2.4.2. In staging, the engine enables it automatically when mapped expert data exceeds 1.2x free RAM and can spill to NVMe. Disabling direct I/O or reserving the loop-carry cache suppresses automatic HostTier selection.
+HostTier caches experts in system RAM. It defaults to off in v2.4.2. On `main`, the engine enables it automatically when mapped expert data exceeds 1.2x free RAM and can spill to NVMe. Disabling direct I/O or reserving the loop-carry cache suppresses automatic HostTier selection.
 
 GLM-5.4 maps the model even if file size or free RAM is unknown. On CUDA cards up to 24 GB, a single slot defaults to `-c 4096 -ub 512`. Use `-c` for a larger context. The launcher adds `--swa-full` when using a draft. See [GLM-5.4 measurements and limits](BENCHMARKS.md#day-1-glm-54-and-deepseek-v41-flash-support).
 

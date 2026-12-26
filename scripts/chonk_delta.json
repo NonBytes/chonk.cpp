@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "base_commit": "5090ef2882aa8c665218b633b840ef48afd186c0",
-  "baseline_tag": "staging-pr6-04c4aaa9",
+  "baseline_tag": "public-1fba03f-04c4aaa9",
   "baseline_patch_sha256": "527669ac0d24451a87c1ede90ebc3a06db01f91a277210ca2c74fe5ad623ac01",
   "baseline_upstream_sha256": "5d63d530c3e8bfc42c5adc140d9e911599c235cf17e48a741e9f66c66cb70397",
   "upstream_allowlist": [
