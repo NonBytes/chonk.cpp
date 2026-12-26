@@ -13,6 +13,7 @@ NVME = ("CHONK_NVME_SLOT_MIB", "CHONK_NVME_QD", "CHONK_NVME_IOCP")
 
 # variant: (GGUF architecture, general.name, filename, launcher family)
 MODERN = {
+    "ling-3.3-flash": ("bailingmoe3", "Ling 3.3 Flash", "Ling-3.3-flash-IQ2_XS-Q6p-00001-of-00014.gguf", "generic"),
     "nemochonk-flash-422b": ("nemochonk", "NemoChonk Flash 422B", "NemoChonk-Flash-422B-Q4_K_M.gguf", "nemochonk"),
     "glm-5.3-flash": ("glm5-next", "GLM 5.3 Flash", "GLM-5.3-Flash-Q4_K_M.gguf", "generic"),
     "minimax-m3": ("minimax-m3", "MiniMax M3", "MiniMax-M3-Q4_K_M.gguf", "generic"),
@@ -110,6 +111,7 @@ def test_names_that_share_an_architecture(tmp_path, arch, name, variant):
 
 
 @pytest.mark.parametrize("filename, variant", [
+    ("Ling-3.30-flash-IQ2_XS.gguf", None),
     ("NemoChonk-Nano-95B-A7B-Q8_0.gguf", "nemochonk-95b"), ("nemochonk_flash-Q4.gguf", "nemochonk-flash-422b"),
     ("MiniMax-M30.gguf", None), ("MiniMax-M2.gguf", None), ("Kimi-K3.gguf", None), ("Kimi-K3.10.gguf", None),
     ("Kimi-K3-1bit.gguf", None), ("Step-3-5bit.gguf", None), ("Step-3.55.gguf", None), ("Mistral-Large-3.gguf", None),
@@ -120,6 +122,7 @@ def test_near_miss_filenames(filename, variant):
 
 
 @pytest.mark.parametrize("arch, family", [
+    ("bailingmoe3", "generic"),
     ("glm4moe", "generic"), ("glm-dsa", "generic"), ("glm5-next", "generic"), ("minimax-m2", "generic"),
     ("minimax-m3", "generic"), ("kimi-k3", "generic"), ("kimi-k31", "generic"), ("step35", "generic"),
     ("mistral4", "mixtral"), ("mistral-large4", "mixtral"),
@@ -172,6 +175,7 @@ def test_explicit_modes_win(sized):
 
 
 @pytest.mark.parametrize("arch, large", [
+    ("bailingmoe3", True),
     ("minimax-m3", True), ("kimi-k31", True), ("step35", True), ("deepseek41", True), ("glm-loop", True),
     # These architectures are shared with other models, so the name has to say which one it is.
     ("mistral-large4", False), ("glm5-next", False), ("nemochonk", False),

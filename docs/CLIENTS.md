@@ -2,24 +2,32 @@
 
 ## Start the server
 
+Choose one command to start the server.
+
 ```bash
-chonk run nemochonk --port 8080              # v2.3.0 and later: downloads the model if needed
-chonk -m MODEL.gguf --preset auto --port 8080  # a GGUF file that you already have
+chonk run nemochonk --port 8080                # download missing files
+chonk -m MODEL.gguf --preset auto --port 8080  # use a local GGUF
 ```
 
-From a Linux source checkout, use `python chonk_launch.py --bin-dir llama_src/build/bin` instead of `chonk` (or `python chonk_launch.py` when `llama-server` is already on `PATH`). `chonk run` and `chonk serve` print the client URLs and the exact context size when they start.
+From a Linux source checkout, replace `chonk` with `python3 chonk_launch.py --bin-dir llama_src/build/bin`. The launcher checks local build and bundle directories for `llama-server`. Use `--bin-dir` for any other location.
 
 | API | Base URL | Clients on this page |
 |---|---|---|
 | OpenAI | `http://127.0.0.1:8080/v1` | Cline, Roo Code, OpenCode, Continue, Open WebUI |
 | Anthropic | `http://127.0.0.1:8080` | Claude Code |
 
-The server does not check the API key unless you set one, so `chonk` is only a placeholder. The server also accepts any model name.
+The examples use `chonk` as a placeholder key. If you set `LLAMA_API_KEY` on the server, use that key in the client.
 
-The launcher can print the settings for four clients without starting a server:
+## Set the context per slot
+
+Use the context printed by `chonk run` or `chonk serve`. Each client gets the total context (`-c`) divided by the number of slots (`-np`). For example, `-c 65536 -np 2` gives each client 32,768 tokens. Include both values when printing settings for a multi-slot server.
+
+CUDA's `--preset long-ctx` increases the context budget for long system prompts and tool definitions. Vulkan uses static layer placement, so all presets start at 8,192 total tokens, including `long-ctx`. The launcher allows at least 512 tokens per slot, subject to the model's trained context limit. Use `-c` to override the preset if you have enough memory.
+
+Print client settings without starting a server.
 
 ```bash
-chonk clients claude-code --port 8080 -c 65536
+chonk clients claude-code --port 8080 -c 65536 -np 2
 chonk clients cline
 chonk clients openwebui
 chonk clients openai
@@ -29,7 +37,7 @@ Without `-c`, `chonk clients claude-code` asks the server on that port for its c
 
 ## Claude Code
 
-bash or zsh:
+For Bash or zsh, run `chonk clients claude-code -c 32768 --os linux`.
 
 ```bash
 export ANTHROPIC_BASE_URL=http://127.0.0.1:8080
@@ -40,7 +48,7 @@ export CLAUDE_CODE_MAX_CONTEXT_TOKENS=32768
 claude
 ```
 
-PowerShell 5.1 or newer:
+For PowerShell 5.1 or newer, run `chonk clients claude-code -c 32768 --os windows`.
 
 ```powershell
 $env:ANTHROPIC_BASE_URL = 'http://127.0.0.1:8080'
@@ -51,12 +59,11 @@ $env:CLAUDE_CODE_MAX_CONTEXT_TOKENS = '32768'
 claude
 ```
 
-- `CLAUDE_CODE_MAX_CONTEXT_TOKENS` must match the `-c` value of the server, or `-c` divided by `-np` with more than one slot. Claude Code does not know the context size of a local model, so without this value it can send more than the server accepts. `--preset auto` picks the context for your GPU, and `chonk run` prints the number to use.
-- The URL has no `/v1`. Claude Code uses the Anthropic API and adds `/v1/messages` itself. The server also has `/v1/messages/count_tokens`, so no proxy is needed.
-- Claude Code asks once whether to use the API key from your environment. Answer yes.
-- Coding agents send long system prompts and tool definitions, so the default context of a small card can be too short. `--preset long-ctx` picks a larger one, and `-c` sets an exact size.
+Set `CLAUDE_CODE_MAX_CONTEXT_TOKENS` to the per-slot context (`-c` divided by `-np`). Claude Code can otherwise send more tokens than the server accepts. When prompted, allow it to use the key from your environment.
 
-**What we checked:** the two routes exist in the server source, and tests check the printed settings. We have not yet run a full Claude Code session against a chonk.cpp server on a GPU, so tool use and long sessions are not verified.
+Leave `/v1` off the base URL. Claude Code adds `/v1/messages` itself. The server source also defines `/v1/messages/count_tokens`.
+
+Tests check the printed settings. We have not yet run a full Claude Code session against a chonk.cpp server on a GPU. Tool use and long sessions remain unverified.
 
 ## Cline and Roo Code
 
@@ -69,7 +76,7 @@ In the extension settings in VS Code, enter:
 | API Key | `chonk` |
 | Model ID | `chonk`, or the printed ID |
 
-Set the context window to the `-c` value of the server.
+Set the context window to the per-slot context (`-c` divided by `-np`).
 
 ## OpenCode
 
@@ -91,7 +98,7 @@ Add a provider to `opencode.json`:
 }
 ```
 
-Set `limit.context` to the `-c` value of the server.
+Set `limit.context` to the per-slot context (`-c` divided by `-np`).
 
 ## Continue
 
@@ -113,7 +120,7 @@ models:
       - tool_use
 ```
 
-Set `contextLength` to the `-c` value of the server.
+Set `contextLength` to the per-slot context (`-c` divided by `-np`).
 
 ## Open WebUI
 
@@ -131,7 +138,14 @@ The four `ENABLE_*` switches stop Open WebUI from sending extra requests for cha
 
 Open WebUI saves these values on its first start and then ignores the variables. If it has run before, add the URL as an OpenAI connection and turn the four features off in its admin settings.
 
-If Open WebUI runs in Docker, `127.0.0.1` is the container itself. Use `http://host.docker.internal:8080/v1`, and start the server with `--host 0.0.0.0`. On Linux, also pass `--add-host=host.docker.internal:host-gateway` to `docker run`.
+In Docker, `127.0.0.1` points to the container. Use `http://host.docker.internal:8080/v1` for a server on the host. On Linux, add `--add-host=host.docker.internal:host-gateway` to `docker run`.
+
+Binding to `--host 0.0.0.0` exposes the server on all network interfaces. Set `LLAMA_API_KEY` on the host before starting the server, configure the same key in Open WebUI and restrict network access to trusted clients.
+
+```bash
+# On the host, with LLAMA_API_KEY already exported
+chonk run nemochonk --host 0.0.0.0 --port 8080
+```
 
 ## Other OpenAI clients
 
@@ -146,7 +160,3 @@ The official OpenAI SDKs read the first two variables. To check the connection, 
 ## WSL2
 
 Update the NVIDIA driver in Windows. Do not install a Linux NVIDIA driver inside WSL2, because it replaces the driver files that Windows provides. Run `nvidia-smi` in WSL2 to check that the GPU is visible.
-
-## Access from other machines
-
-`--host 0.0.0.0` makes the server reachable from your network. Set `LLAMA_API_KEY` before you start it, and use that key in the client instead of `chonk`.

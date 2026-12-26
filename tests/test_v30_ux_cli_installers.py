@@ -145,7 +145,8 @@ def test_catalog_matches_the_readme():
         for f in (*pack.files, *filter(None, [pack.draft])):
             if f.sha256 is None:
                 continue
-            row = next(line for line in readme.splitlines() if f"{pack.repo}/resolve/main/{f.name})" in line and "`" in line
+            repo = f.source_repo or pack.repo
+            row = next(line for line in readme.splitlines() if f"{repo}/resolve/main/{f.name})" in line and "`" in line
                        and f.sha256 in line)
             assert f"{f.size:,}" in row, f.name
 
@@ -306,7 +307,9 @@ def test_real_run_downloads_then_launches(tiny_pack, tmp_path, capsys):
     model = tmp_path / "models/V3sr/Tiny-GGUF/Tiny-Q8_0.gguf"
     server = started[-1]
     assert model.is_file() and server[server.index("-m") + 1] == str(model)
-    assert "http://127.0.0.1:8080/v1" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "http://127.0.0.1:8080/v1" in err
+    assert err.count("[chonk] engine=") == 1
 
 
 def test_nothing_is_downloaded_when_the_launch_cannot_work(tiny_pack, tmp_path, monkeypatch, capsys):
@@ -529,7 +532,8 @@ def test_install_ps1_end_to_end(tmp_path, tampered):
 def test_changed_files_are_ascii():
     for rel in ("chonk_launch.py", "scripts/install.sh", "scripts/install.ps1", "scripts/run_chonk.sh", "docs/CLIENTS.md",
                 ".gitattributes", "tests/test_v30_ux_cli_installers.py", "tests/test_v23_residency_and_ux.py", "tests/test_release_kit.py",
-                "tests/test_v30_models_and_ux.py", "scripts/check_v30_seams.py", "scripts/analyze_glm54_trace.py"):
+                "tests/test_engine_routing.py", "tests/test_v30_models_and_ux.py",
+                "scripts/check_v30_seams.py", "scripts/analyze_glm54_trace.py"):
         data = (ROOT / rel).read_bytes()
         assert data.isascii(), f"{rel} has a non-ASCII character such as an en or em dash"
         if rel.endswith(".sh"):

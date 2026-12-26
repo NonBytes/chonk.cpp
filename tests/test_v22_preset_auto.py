@@ -410,8 +410,10 @@ BASE = ["-m", "NemoChonk-95B.gguf", "--os", "linux", "--vram-tier", "24", "--dry
 def test_plan_without_preset_keeps_v21_json(capsys):
     assert cl.main([*BASE, "--json"]) == 0
     out = capsys.readouterr()
-    assert not {"preset", "model_variant", "notes", "client_config"} & set(json.loads(out.out))
-    assert out.err == ""
+    assert set(json.loads(out.out)) == {
+        "os", "backend", "model_family", "gpu", "profile", "env", "cmd", "rejected_knobs_off",
+    }
+    assert out.err == "[chonk] engine=llama requested=auto backend=cuda reason=moe_model\n"
 
 
 def test_notices_go_to_stderr(capsys):

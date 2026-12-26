@@ -11,6 +11,7 @@ Verifies:
 from __future__ import annotations
 
 from pathlib import Path
+import json
 import os
 import re
 import shutil
@@ -104,6 +105,7 @@ def test_release_workflow_yaml_and_schema() -> None:
 
     matrix_entries = jobs["build"]["strategy"]["matrix"]["include"]
     targets = {entry["target"]: entry for entry in matrix_entries}
+    assert len(matrix_entries) == len(targets) == 4
     assert set(targets.keys()) == {
         "linux-x64-cuda",
         "windows-x64-cuda",
@@ -368,6 +370,14 @@ def test_install_ps1_dry_run_and_fail_closed_checksum(
 # 4. Docs Hygiene & README Preservation
 # ---------------------------------------------------------------------------
 
+@pytest.mark.parametrize("rel", [
+    "README.md", "docs/BENCHMARKS.md", "docs/LINUX.md", "docs/CLIENTS.md", "docs/V2_RELEASE_ROADMAP.md",
+])
+def test_release_docs_are_ascii_lf(rel):
+    data = (ROOT / rel).read_bytes()
+    assert data.isascii() and b"\r" not in data and data.endswith(b"\n")
+
+
 def test_roadmap_doc_clean_and_readme_links_valid() -> None:
     assert ROADMAP_DOC.is_file()
     doc = ROADMAP_DOC.read_text(encoding="utf-8")
@@ -438,8 +448,6 @@ def test_roadmap_doc_clean_and_readme_links_valid() -> None:
 def test_release_workflow_engine_p0_p1_gates() -> None:
     """Verify the engine patch, commit pin, sm_120a TC, NCCL off, --threads 0, licenses and bundle info."""
     patch_file = ROOT / "patches" / "chonk-v2.4.patch"
-    if not patch_file.is_file():
-        patch_file = ROOT / "patches" / "chonk-v2.3.patch"
     assert patch_file.is_file() and patch_file.stat().st_size > 1_000_000
 
     raw = WORKFLOW_PATH.read_text(encoding="utf-8")
@@ -458,6 +466,8 @@ def test_release_workflow_engine_p0_p1_gates() -> None:
     # P0.5 license packaging: both Linux and Windows archives must bundle MIT LICENSE + upstream llama.cpp LICENSE
     linux_pkg = next(s["run"] for s in build_steps if s.get("name") == "Stage and package bundle (Linux)")
     win_pkg = next(s["run"] for s in build_steps if s.get("name") == "Stage and package bundle (Windows)")
+    assert linux_pkg.count('cp chonk_launch.py "${STAGE}/chonk_launch.py"') == 1
+    assert win_pkg.count('Copy-Item "chonk_launch.py" (Join-Path $stage "chonk_launch.py") -Force') == 1
     assert 'cp LICENSE "${STAGE}/LICENSE"' in linux_pkg
     assert 'cp llama_src/LICENSE "${STAGE}/LICENSE-llama.cpp.txt"' in linux_pkg
     assert 'Copy-Item "LICENSE" (Join-Path $stage "LICENSE") -Force' in win_pkg
@@ -472,6 +482,39 @@ def test_release_workflow_engine_p0_p1_gates() -> None:
     assert 'Copy-Item "scripts\\analyze_glm54_trace.py" (Join-Path $scriptsStage "analyze_glm54_trace.py") -Force' in win_pkg
     assert "python3 scripts/verify_linux_bundle_isa.py" in linux_pkg
     assert "python scripts/verify_windows_bundle_dlls.py" in win_pkg
+
+
+def test_staged_launcher_works_without_native(tmp_path):
+    stage = tmp_path / "release bundle"
+    stage.mkdir()
+    launcher = stage / "chonk_launch.py"
+    shutil.copyfile(ROOT / launcher.name, launcher)
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("PYTHONPATH", "CHONK_", "GGML_", "LLAMA_", "CUDA_"))}
+    env["CHONK_MODELS_DIR"] = str(tmp_path / "models")
+
+    def run(*args, expected=0):
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", str(launcher), *args], cwd=stage, env=env,
+            capture_output=True, text=True, timeout=30,
+        )
+        assert result.returncode == expected, result.stderr
+        return result
+
+    assert "--engine" in run("--help").stdout
+    flags = ["--dry-run", "-m", "model.gguf", "--os", "linux", "--threads", "8"]
+    assert "llama-server" in run(*flags).stdout
+    refused = run(*flags, "--engine", "cuda-native", expected=2)
+    assert "[chonk] engine=none" in refused.stderr and not refused.stdout
+    for target in ("linux", "windows"):
+        for backend in ("cuda", "vulkan"):
+            flags = ["--dry-run", "--json", "--os", target, "--backend", backend]
+            for args in (["run", "nemochonk"], ["run", "glm54", "--engine", "llama"]):
+                result = run(*args, *flags)
+                payload = json.loads(result.stdout)
+                assert (payload["os"], payload["backend"]) == (target, backend)
+                assert "llama-server" in payload["cmd"][0]
+                assert result.stderr.count("[chonk] engine=llama ") == 1
+    assert list(stage.iterdir()) == [launcher]
 
 
 def test_retired_patches_are_gone() -> None:

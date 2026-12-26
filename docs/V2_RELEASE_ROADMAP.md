@@ -1,24 +1,29 @@
-# chonk.cpp v2.3.0 prebuilt releases
+# chonk.cpp prebuilt releases
 
-chonk.cpp ships prebuilt binaries and 1-line installers alongside the cross-platform GPU tier launcher so users do not need to clone `llama.cpp`, apply patches, or compile CUDA manually.
+Use the [quickstart](../README.md#quickstart) to install the published v2.4.2 binaries. You need 64-bit Python 3.10+, an x86-64 CPU with AVX2, FMA, F16C and BMI2, and a compatible GPU driver. Vulkan also needs a loader.
 
-## Release Artifacts
+## Installation and upgrades
 
-Each manual `workflow_dispatch` release build produces four self-contained archives from pinned `llama.cpp` base commit `5090ef2882aa8c665218b633b840ef48afd186c0` with [`patches/chonk-v2.4.patch`](../patches/chonk-v2.4.patch) (engine commit `18320f86ab301492607ae1696164cae87e1a8476`), verified against `SHA256SUMS.txt` and bound to the engine commit and the patch SHA-256 in `BUNDLE_INFO.txt`:
+1. Download the Bash or PowerShell installer from the release tag.
+2. Run the installer with the same version pinned. It selects CUDA or Vulkan, downloads the matching archive and checks its SHA-256 against `SHA256SUMS.txt` before extraction. A missing, ambiguous or mismatched checksum stops installation.
 
-- `linux-x64-cuda`: Portable x86-64 AVX2/FMA Ubuntu binaries (`llama-server`, `llama-cli`, `llama-perplexity`) for `sm_75;sm_80;sm_86;sm_89;sm_120a-real` (`-DCHONK_SM120A_MXFP4_TC=ON`, NCCL disabled), bundled CUDA 12.8 shared runtime libs, `chonk_launch.py`, `scripts/run_chonk.sh`, `LICENSE`, and `LICENSE-llama.cpp.txt`.
-- `windows-x64-cuda`: Portable x86-64 AVX2/FMA Windows binaries (`llama-server.exe`, `llama-cli.exe`, `llama-perplexity.exe`), CUDA 12.8 runtime DLLs, `chonk_launch.py`, `LICENSE`, and `LICENSE-llama.cpp.txt`.
-- `linux-x64-vulkan`: Linux Vulkan binaries (`-DGGML_VULKAN=ON`) for AMD/Intel 12GB+ GPUs with `LLAMA_NEMOCHONK_GDP3=0`, `LICENSE`, and `LICENSE-llama.cpp.txt`.
-- `windows-x64-vulkan`: Windows Vulkan binaries (`-DGGML_VULKAN=ON`) for AMD/Intel 12GB+ GPUs with `LLAMA_NEMOCHONK_GDP3=0`, `LICENSE`, and `LICENSE-llama.cpp.txt`.
+The installers in this checkout preserve unmanaged files. They back up managed files during replacement and attempt to restore them if an upgrade fails. Keep model downloads outside the install directory.
 
-## Engine Patch
+After installing the `chonk` command, the installers print the next steps. Run `chonk doctor` to check your setup and `chonk run nemochonk` to download the model and start the server.
 
-- Every build applies one file, `patches/chonk-v2.4.patch`, directly onto pinned `llama.cpp` `5090ef2882aa8c665218b633b840ef48afd186c0`. It replaces the v2.3 patch and every earlier v1.x, v2.0.x, v2.1 and v2.2 patch.
-- The patch includes a backport of the open upstream sparse attention PR [ggml-org/llama.cpp#35176](https://github.com/ggml-org/llama.cpp/pull/35176).
-- Apply it with `git apply --whitespace=error`. The patch has no whitespace errors.
+## Release archives
 
-## 1-Line Public Installers
+The [release workflow](../.github/workflows/release-binaries.yml) builds four archives. Each includes `llama-server`, `llama-cli`, `llama-perplexity`, the Python launcher, licenses and `BUNDLE_INFO.txt`. Linux archives also include `run_chonk.sh`.
 
-See [version-pinned installation instructions](../README.md#quickstart) for the current Linux Bash and Windows PowerShell installer commands.
+| Backend | Linux tar.gz | Windows zip | Runtime |
+| - | - | - | - |
+| CUDA | `linux-x64-cuda` | `windows-x64-cuda` | Bundled CUDA 12.8 runtime and cuBLAS libraries. NCCL disabled. |
+| Vulkan | `linux-x64-vulkan` | `windows-x64-vulkan` | System Vulkan driver and loader. The launcher sets `LLAMA_NEMOCHONK_GDP3=0`. |
 
-Both installers verify `SHA256SUMS.txt` fail-closed before extraction, stage upgrades atomically with backup/rollback, auto-detect NVIDIA CUDA vs Vulkan, install the `chonk` CLI shim, and print the 1-line `chonk --model ...` command.
+CUDA release builds target `75;80;86;89;120a-real` and enable `CHONK_SM120A_MXFP4_TC` for Blackwell. See the [Linux build guide](LINUX.md) for source builds.
+
+## Engine provenance
+
+The published v2.4.2 archives use `llama.cpp` base `80ca635` and engine `5385768`. Check `BUNDLE_INFO.txt` for the engine commit and patch SHA-256 of a specific archive.
+
+This staging checkout applies [`patches/chonk-v2.4.patch`](../patches/chonk-v2.4.patch) to `llama.cpp` base `5090ef2882aa8c665218b633b840ef48afd186c0`. The patch comes from engine commit `18320f86ab301492607ae1696164cae87e1a8476` and includes the [sparse attention backport](https://github.com/ggml-org/llama.cpp/pull/35176).

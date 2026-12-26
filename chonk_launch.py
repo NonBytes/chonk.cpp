@@ -64,12 +64,68 @@ VRAM_TIERS: tuple[str, ...] = (
 )
 
 BACKENDS: tuple[str, ...] = ("cuda", "vulkan")
+ENGINES: tuple[str, ...] = ("auto", "cuda-native", "llama")
 OS_CHOICES: tuple[str, ...] = ("linux", "windows")
 PRESETS: tuple[str, ...] = ("auto", "speed", "quality", "low-ram", "long-ctx")
 SPARSE_DOWN_MODES: tuple[str, ...] = ("off", "cpu", "gpu", "both")
 NVME_DIRECT_DECODE_MODES: tuple[str, ...] = ("auto", "on", "off")
 CLIENTS: tuple[str, ...] = ("openwebui", "cline", "claude-code", "openai")
 COMMANDS: tuple[str, ...] = ("run", "serve", "doctor", "clients")
+
+NATIVE_CANDIDATE_ARCHS: tuple[str, ...] = ("muse-glimmer",)
+NATIVE_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
+NATIVE_ALLOWED_CLIENTS: frozenset[str] = frozenset({"openai", "cline", "openwebui"})
+NATIVE_BUNDLE_SCHEMA_VERSION = 1
+NATIVE_ENV_ALLOWLIST: tuple[str, ...] = (
+    "PATH",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+    "HOME",
+    "USERPROFILE",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "PROGRAMDATA",
+    "LD_LIBRARY_PATH",
+    "CUDA_PATH",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "XDG_CACHE_HOME",
+)
+NATIVE_FORBIDDEN_ENV_PREFIXES: tuple[str, ...] = (
+    "LLAMA_",
+    "GGML_",
+    "CHONK_",
+    "GLIMMER_",
+    "HF_TOKEN",
+    "HUGGING_FACE_",
+    "HUGGINGFACE_",
+    "OPENAI_",
+    "ANTHROPIC_",
+)
+NATIVE_FORBIDDEN_CLI_FLAGS: tuple[str, ...] = (
+    "-cmoe",
+    "--moe-cache-fit",
+    "-ngl",
+    "-ctk",
+    "-ctv",
+    "-fa",
+    "--spec-type",
+    "--spec-draft-model",
+    "--suffix-cache",
+    "-ot",
+    "-lm",
+    "--ludicrous",
+    "--chonk-fast",
+    "--ple",
+    "-md",
+    "--draft",
+)
 
 # Same limit as the engine (beta_max in chonk-route-swap.h), so a plan never records a value that is not applied.
 MOE_CACHE_BIAS_MAX = 0.10
@@ -263,6 +319,81 @@ class ResidencyPlan:
     spare_mib: int  # usable VRAM minus everything above; negative when it does not fit
     reason: str
     ubatch: int = 0  # the -ub that this budget assumes
+
+
+@dataclass(frozen=True)
+class EngineDecision:
+    requested: str
+    selected: str | None
+    reason: str
+    artifact_id: str | None = None
+
+
+@dataclass(frozen=True)
+class NativeGpuFacts:
+    name: str
+    vram_mib: float
+    free_vram_mib: float
+    compute_cap: str
+    sm_arch: str
+    driver: str
+    uuid: str
+    os_name: str
+    arch: str
+    is_wsl: bool = False
+
+
+@dataclass(frozen=True)
+class NativeTuple:
+    artifact_id: str
+    qualification_id: str
+    manifest_sha256: str
+    service_abi: str
+    service_relpath: str
+    python_relpath: str
+    bin_relpath: str
+    required_files: tuple[tuple[str, str], ...]
+    model_sha256: str
+    model_name: str
+    architecture: str
+    quant_signature: str
+    os_name: str
+    arch: str
+    gpu_sku: str
+    sm_arch: str
+    min_driver: tuple[int, ...]
+    max_driver: tuple[int, ...] | None
+    min_vram_mib: int
+    ctx_per_slot: int
+    slots: int
+    kv_mode: str = "f16"
+    tokenizer_sha256: str | None = None
+    min_free_vram_mib: int = 0
+    min_host_ram_bytes: int = 0
+    min_cache_disk_bytes: int = 0
+    enabled: bool = True
+
+
+NATIVE_QUALIFIED_TUPLES: tuple[NativeTuple, ...] = ()
+
+
+@dataclass(frozen=True)
+class NativePlan:
+    decision: EngineDecision
+    os_name: str
+    backend: str
+    gpu: GpuInfo
+    model: Path
+    ctx_per_slot: int
+    slots: int
+    artifact_id: str
+    cmd: list[str]
+    env: dict[str, str]
+    model_variant: str = "muse-glimmer-1.5-30b-int4"
+    notes: tuple[str, ...] = ()
+    device_uuid: str = ""
+    cache_dir: Path | None = None
+    bundle_dir: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -714,6 +845,7 @@ _GGUF_ARCH_TO_FAMILY: dict[str, str] = {
     "step35": "generic",
     "hy_v4_flash": "generic",
     "hy-v4-flash": "generic",
+    "bailingmoe3": "generic",
 }
 
 
@@ -1038,6 +1170,7 @@ MODEL_VARIANTS: tuple[ModelVariant, ...] = (
     ModelVariant("gemma-4-26b-a4b", "generic", ("gemma4",), r"gemma-?4.*26b", "gelu", compact=True),
     ModelVariant("deepseek-v4.1-flash", "deepseek-moe", _DEEPSEEK_ARCHS, r"deepseek-?v?4[.-]?1.*flash", "silu", large=True),
     ModelVariant("hy4.1-flash", "generic", ("hy_v4_flash",), r"(?<![a-z])hy-?(?:v4|4[.-]?1)(?!\d|-?bit).*flash", "silu", large=True),
+    ModelVariant("ling-3.3-flash", "generic", ("bailingmoe3",), r"(?<![a-z0-9])ling-?3[.-]3-?flash(?![a-z0-9])", "silu", has_mtp=False, large=True),
     ModelVariant("glm-5.4", "glm-loop", ("glm_loop",), _GLM_LOOP_NAME, "silu", large=True),
     # (?!\d|-?bit) keeps a quant such as "Step-3-5bit" from reading as version 3.5.
     ModelVariant("glm-5.3-flash", "generic", ("glm5_next",), r"glm-?5[.-]?3(?!\d|-?bit).*flash|glm-?5-?next", "silu", large=True),
@@ -1052,7 +1185,7 @@ _VARIANTS_BY_NAME = {v.name: v for v in MODEL_VARIANTS}
 # The model that a header with this architecture means when no other variant matches its name.
 _ARCH_DEFAULT_VARIANT = {"nemochonk": "nemochonk-95b", "glm_loop": "glm-5.4", "hy_v4_flash": "hy4.1-flash"}
 # Architectures with one model each, which is large. Their header is enough, whatever the file is called.
-_LARGE_MOE_ARCHS = ("glm-loop", "deepseek41", "hy_v4_flash", "minimax-m3", "kimi-k31", "step35")
+_LARGE_MOE_ARCHS = ("glm-loop", "deepseek41", "hy_v4_flash", "bailingmoe3", "minimax-m3", "kimi-k31", "step35")
 
 # Activation for models that are no known variant. "generic" stays unknown.
 _FAMILY_ACTIVATION = {"nemochonk": "relu2", "qwen4-moe": "silu", "deepseek-moe": "silu", "glm-loop": "silu", "mixtral": "silu"}
@@ -1345,12 +1478,64 @@ def dfly21_vram_headroom_mib(draft_path: str | Path | None) -> int:
     return DFLY21_VRAM_HEADROOM_MIB
 
 
+_DSPARK_NAME_RE = re.compile(r"(?<![a-z0-9])dspark(?![a-z0-9])", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class ManagedDraftSpec:
+    target_arch: str
+    draft_arch: str
+    spec_type: str
+    required_tensor: str
+    block_size: int
+
+
+def _validate_managed_pair(
+    model: Path,
+    draft: Path,
+    spec: ManagedDraftSpec,
+    explicit_spec_type: str | None = None,
+) -> None:
+    if explicit_spec_type is not None and explicit_spec_type != spec.spec_type:
+        raise LaunchConfigError(
+            f"conflicting --spec-type '{explicit_spec_type}' for managed draft pair; expected '{spec.spec_type}'"
+        )
+    target_path = Path(model)
+    if target_path.is_file():
+        target_layout = read_gguf_layout(target_path)
+        if target_layout is None or target_layout.architecture != spec.target_arch:
+            got = target_layout.architecture if target_layout is not None else "unreadable"
+            raise LaunchConfigError(
+                f"managed target GGUF architecture mismatch: expected '{spec.target_arch}', got '{got}'"
+            )
+    draft_path = Path(draft)
+    if draft_path.is_file():
+        draft_layout = read_gguf_layout(draft_path)
+        if draft_layout is None or draft_layout.architecture != spec.draft_arch:
+            got = draft_layout.architecture if draft_layout is not None else "unreadable"
+            raise LaunchConfigError(
+                f"managed draft GGUF architecture mismatch: expected '{spec.draft_arch}', got '{got}'"
+            )
+        tensor_names = {name for name, _ in draft_layout.tensors}
+        if not tensor_names or spec.required_tensor not in tensor_names:
+            raise LaunchConfigError(
+                f"managed draft GGUF missing required tensor '{spec.required_tensor}' for '{spec.spec_type}'"
+            )
+        detected = detect_dflash_header(draft_layout)
+        if detected is None or detected[0] != spec.spec_type or detected[1] != spec.block_size:
+            raise LaunchConfigError(
+                f"managed draft GGUF mismatch: expected ({spec.spec_type}, block_size={spec.block_size}), got {detected}"
+            )
+
+
 def detect_draft_type(draft_path: str | Path) -> str | None:
     """Speculation type of a block-diffusion, DFly2.1 or MTP draft from its header or filename, None if it is none."""
     ident = read_gguf_identity(draft_path)
     if is_dfly21_draft(draft_path, identity=ident):
         return "draft-dfly21"
     label = " ".join(_model_label(t) for t in (ident.name, _basename(draft_path)) if t)
+    if _DSPARK_NAME_RE.search(label):
+        return "draft-dspark"
     if re.search(r"dflash-?2", label):
         return "draft-dflash2"
     if ident.architecture == "dflash" or "dflash" in label:
@@ -2704,6 +2889,7 @@ def create_launch_plan(
     force_draft: bool = False,
     force_host_tier: bool = False,
     quant_tag: str = "",
+    managed_draft: ManagedDraftSpec | None = None,
 ) -> LaunchPlan:
     os_name = detect_os(os_override)
     eff_backend = backend.strip().lower()
@@ -2795,6 +2981,8 @@ def create_launch_plan(
         )
     use_dfly21 = False
     if draft is not None:
+        if managed_draft is not None:
+            _validate_managed_pair(model, draft, managed_draft, explicit_spec_type=spec_type)
         draft_layout = read_gguf_layout(draft)
         dflash = detect_dflash_header(draft_layout)
         dfly21 = is_dfly21_draft(draft, layout=draft_layout)
@@ -2802,6 +2990,10 @@ def create_launch_plan(
             spec_type = "draft-dfly21"
         elif spec_type is None and dflash is not None:
             spec_type = dflash[0]
+        elif spec_type is None and managed_draft is not None:
+            spec_type = managed_draft.spec_type
+        elif spec_type is None and _DSPARK_NAME_RE.search(_model_label(_basename(draft))):
+            spec_type = "draft-dspark"
         elif spec_type is None and preset is not None:
             spec_type = detect_draft_type(draft)
             if spec_type is None and variant is not None and not variant.has_mtp:
@@ -2825,6 +3017,11 @@ def create_launch_plan(
         ):
             # One block holds the last accepted token plus block_size - 1 drafted ones.
             spec_depth = dflash[1] - 1
+        elif (
+            spec_depth is None and managed_draft is not None
+            and managed_draft.spec_type in (spec_type or "").split(",") and profile.default_n_parallel == 1
+        ):
+            spec_depth = managed_draft.block_size - 1
     if preset is not None:
         if ctx is None:
             ctx = profile.default_ctx if glm_small_ctx else preset_ctx(preset, profile, variant, identity.context_length)
@@ -3120,7 +3317,674 @@ def create_launch_plan(
     return plan
 
 
-def plan_to_dict(plan: LaunchPlan) -> dict[str, Any]:
+def _host_arch() -> str:
+    raw = platform.machine().strip().lower()
+    if raw in ("amd64", "x86_64", "x64"):
+        return "x86_64"
+    if raw in ("arm64", "aarch64"):
+        return "arm64"
+    return raw or "unknown"
+
+
+def _is_wsl() -> bool:
+    return platform.system().lower() == "linux" and "microsoft" in platform.release().lower()
+
+
+def _parse_driver_tuple(driver: str) -> tuple[int, ...] | None:
+    parts = driver.strip().split(".")
+    if not parts or not all(p.isdigit() for p in parts):
+        return None
+    return tuple(int(p) for p in parts)
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        while chunk := fh.read(8 * _MIB):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _safe_bundle_child(bundle_dir: Path, relpath: str) -> Path | None:
+    if not relpath or relpath.startswith(("/", "\\")) or ":" in relpath:
+        return None
+    parts = PurePosixPath(relpath.replace("\\", "/")).parts
+    if not parts or ".." in parts:
+        return None
+    try:
+        root = bundle_dir.resolve(strict=True)
+        candidate = (root / Path(*parts)).resolve(strict=False)
+        candidate.relative_to(root)
+    except (OSError, ValueError):
+        return None
+    return candidate
+
+
+def _native_bundle_dir(native_dir: Path | None = None) -> Path | None:
+    if native_dir is not None:
+        return Path(native_dir)
+    raw = os.environ.get("CHONK_NATIVE_DIR", "").strip()
+    return Path(raw) if raw else None
+
+
+def _verify_native_bundle(bundle_dir: Path, row: NativeTuple) -> tuple[bool, str]:
+    if not bundle_dir.is_dir():
+        return False, "bundle directory missing"
+    manifest_path = _safe_bundle_child(bundle_dir, "manifest.json")
+    if manifest_path is None or not manifest_path.is_file():
+        return False, "manifest.json missing or escaping bundle root"
+    try:
+        if _sha256_file(manifest_path) != row.manifest_sha256:
+            return False, "manifest.json SHA-256 mismatch"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False, "manifest.json unreadable"
+    if not isinstance(manifest, dict):
+        return False, "manifest.json root is not an object"
+    if manifest.get("schema_version") != NATIVE_BUNDLE_SCHEMA_VERSION:
+        return False, "unsupported native manifest schema"
+    expected_fields = {
+        "artifact_id": row.artifact_id,
+        "service_abi": row.service_abi,
+        "os": row.os_name,
+        "arch": row.arch,
+        "service_relpath": row.service_relpath,
+        "python_relpath": row.python_relpath,
+        "bin_relpath": row.bin_relpath,
+    }
+    for key, want in expected_fields.items():
+        if manifest.get(key) != want:
+            return False, f"manifest field {key} mismatch"
+    if "quant_signature" in manifest and manifest.get("quant_signature") != row.quant_signature:
+        return False, "manifest quant_signature mismatch"
+    service_path = _safe_bundle_child(bundle_dir, row.service_relpath)
+    python_path = _safe_bundle_child(bundle_dir, row.python_relpath)
+    bin_path = _safe_bundle_child(bundle_dir, row.bin_relpath)
+    if service_path is None or not service_path.is_file():
+        return False, "service entry point missing"
+    if python_path is None or not python_path.is_file():
+        return False, "bundle python missing"
+    if bin_path is None or not bin_path.is_dir():
+        return False, "bundle bin directory missing"
+    for rel, expected_sha in row.required_files:
+        fpath = _safe_bundle_child(bundle_dir, rel)
+        if fpath is None or not fpath.is_file():
+            return False, f"required bundle file missing: {rel}"
+        try:
+            if _sha256_file(fpath) != expected_sha:
+                return False, f"required bundle file SHA-256 mismatch: {rel}"
+        except OSError:
+            return False, f"required bundle file unreadable: {rel}"
+    return True, "ok"
+
+
+def _query_native_gpu_facts(
+    gpu_index: int | None,
+    *,
+    smi_runner: Callable[[list[str]], str] | None = None,
+) -> tuple[NativeGpuFacts | None, str]:
+    raw_mask = os.environ.get("CUDA_VISIBLE_DEVICES", "0") if gpu_index is None else str(gpu_index)
+    tokens = [tok.strip() for tok in raw_mask.split(",") if tok.strip()]
+    if not tokens or any(tok.lower() in ("-1", "nodevfiles") for tok in tokens):
+        return None, "no_visible_gpu"
+    if len(tokens) != 1:
+        return None, "ambiguous_gpu_mask"
+    dev = tokens[0]
+    cmd = [
+        "nvidia-smi",
+        f"--id={dev}",
+        "--query-gpu=name,compute_cap,memory.total,memory.free,driver_version,uuid",
+        "--format=csv,noheader,nounits",
+    ]
+    if smi_runner is not None:
+        try:
+            raw_out = smi_runner(cmd)
+        except Exception:
+            return None, "gpu_probe_failed"
+    else:
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=10)
+        except OSError:
+            return None, "gpu_probe_failed"
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return None, "gpu_probe_failed"
+        raw_out = proc.stdout
+    lines = [ln.strip() for ln in raw_out.strip().splitlines() if ln.strip()]
+    if len(lines) != 1:
+        return None, "ambiguous_gpu_mask"
+    parts = [p.strip() for p in lines[0].split(",")]
+    if len(parts) < 6:
+        return None, "gpu_probe_failed"
+    name, compute_cap, total_s, free_s, driver, uuid = parts[:6]
+    try:
+        vram_mib = round(float(total_s), 2)
+        free_mib = round(float(free_s), 2)
+    except ValueError:
+        return None, "gpu_probe_failed"
+    if not uuid:
+        return None, "gpu_probe_failed"
+    return (
+        NativeGpuFacts(
+            name=name,
+            vram_mib=vram_mib,
+            free_vram_mib=free_mib,
+            compute_cap=compute_cap,
+            sm_arch=normalize_sm_arch(compute_cap),
+            driver=driver,
+            uuid=uuid,
+            os_name=detect_os("auto"),
+            arch=_host_arch(),
+            is_wsl=_is_wsl(),
+        ),
+        "ok",
+    )
+
+
+def _is_moe_local_model(
+    model: Path,
+    layout: GgufLayout | None,
+    arch: str | None,
+    model_family: str = "auto",
+) -> bool:
+    if arch is not None:
+        if arch in _GGUF_ARCH_TO_FAMILY:
+            return True
+        if layout is not None:
+            expert_count = layout.get("expert_count")
+            if isinstance(expert_count, int) and expert_count > 0:
+                return True
+            if any(_EXPERT_TENSOR_RE.search(name) for name, _ in layout.tensors):
+                return True
+        return False
+    return detect_model_family(model, model_family) != "generic" or detect_model_variant(model, model_family) is not None
+
+
+_NATIVE_ALLOWED_DESTS: frozenset[str] = frozenset({
+    "words",
+    "command",
+    "hub_spec",
+    "hf_repo",
+    "model",
+    "engine",
+    "engine_explicit",
+    "backend",
+    "bin_dir",
+    "models_dir",
+    "dry_run",
+    "print_cmd",
+    "json",
+    "json_out",
+    "skip_ram_check",
+    "no_draft",
+    "gpu_index",
+    "host",
+    "port",
+    "os_override",
+    "preset",
+    "n_parallel",
+    "ctx",
+    "temp",
+    "print_client_config",
+})
+
+_NATIVE_DEFAULT_ONLY_DESTS: dict[str, tuple[Any, str]] = {
+    "force_draft": (False, "--force-draft"),
+    "draft": (None, "-md/--draft"),
+    "mmproj": (None, "--mmproj"),
+    "mmproj_on_demand": (False, "--mmproj-on-demand"),
+    "no_mmproj_offload": (False, "--no-mmproj-offload"),
+    "model_family": ("auto", "--model-family"),
+    "vram_gib": (None, "--vram-gib"),
+    "vram_tier": ("auto", "--vram-tier"),
+    "ubatch": (None, "-ub/--ubatch"),
+    "threads": (None, "-t/--threads"),
+    "spec_type": (None, "--spec-type"),
+    "suffix_anchor": (False, "--suffix-anchor"),
+    "cache_type_k_idx": (None, "-ctkidx"),
+    "phase_pure_waves": (False, "--phase-pure-waves"),
+    "hetero_moe": (False, "--hetero-moe"),
+    "compact_qsa": (False, "--compact-qsa"),
+    "blackwell_fp4_prefill": (False, "--blackwell-fp4-prefill"),
+    "full_tail_sweep": (False, "--full-tail-sweep"),
+    "expert_set": (None, "--expert-set"),
+    "route_trace": (None, "--route-trace"),
+    "nvme_direct_decode": ("auto", "--nvme-direct-decode"),
+    "nvme_threads": (None, "--nvme-threads"),
+    "nvme_qd": (None, "--nvme-qd"),
+    "pin_budget_gib": (None, "--pin-budget-gib"),
+    "suffix_patterns": (False, "--suffix-patterns"),
+    "spec_depth": (None, "--spec-depth"),
+    "cache_mib": (0, "--cache-mib"),
+    "moe_cache_host_mib": (None, "--moe-cache-host-mib"),
+    "force_host_tier": (False, "--force-host-tier"),
+    "cache_ram_mib": (None, "--cache-ram"),
+    "vulkan_gpu_moe_layers": (None, "--vulkan-gpu-moe-layers"),
+    "force_cmoe": (False, "--force-cmoe"),
+    "experimental_prefetch": (False, "--experimental-prefetch"),
+    "experimental_sniper": (False, "--experimental-sniper"),
+    "disk_stream": (False, "--disk-stream"),
+    "pin_experts": (False, "--pin-experts"),
+    "ludicrous": (False, "--ludicrous"),
+    "chonk_fast": (False, "--chonk-fast"),
+    "moe_cache_bias": (0.0, "--moe-cache-bias"),
+    "sparse_down": ("off", "--sparse-down"),
+    "jinja": (False, "--jinja"),
+    "no_warmup": (False, "--no-warmup"),
+}
+
+
+def _native_unsupported_options(
+    args: argparse.Namespace,
+    active_tuples: tuple[NativeTuple, ...],
+) -> list[str]:
+    bad: list[str] = []
+    host_os = detect_os("auto")
+    os_override = getattr(args, "os_override", "auto")
+    if os_override not in ("auto", host_os):
+        bad.append(f"--os {os_override}")
+    host = str(getattr(args, "host", "127.0.0.1")).strip().lower()
+    if host not in NATIVE_LOOPBACK_HOSTS:
+        bad.append(f"--host {host}")
+    port = getattr(args, "port", 8080)
+    if not isinstance(port, int) or not (1 <= port <= 65535):
+        bad.append("--port")
+    preset = getattr(args, "preset", None)
+    if preset not in (None, "auto"):
+        bad.append(f"--preset {preset}")
+    slots = getattr(args, "n_parallel", None)
+    allowed_slots = {r.slots for r in active_tuples} if active_tuples else {1}
+    eff_slots = 1 if slots is None else slots
+    if eff_slots not in allowed_slots:
+        bad.append(f"-np {eff_slots}")
+    temp = getattr(args, "temp", 0.0)
+    if temp != 0.0:
+        bad.append(f"--temp {temp}")
+    client = getattr(args, "print_client_config", None)
+    if client is not None and client not in NATIVE_ALLOWED_CLIENTS:
+        bad.append(f"--print-client-config {client}")
+    expected_ctxs = {r.ctx_per_slot for r in active_tuples} if active_tuples else {8192}
+    req_ctx = getattr(args, "ctx", None)
+    eff_ctx = 16384 if req_ctx is None else req_ctx
+    if not isinstance(eff_ctx, int) or eff_ctx <= 0 or eff_ctx not in expected_ctxs:
+        bad.append("-c/--ctx")
+    for dest, (default_val, label) in _NATIVE_DEFAULT_ONLY_DESTS.items():
+        if hasattr(args, dest):
+            val = getattr(args, dest)
+            if val != default_val:
+                bad.append(label)
+    known_dests = _NATIVE_ALLOWED_DESTS | set(_NATIVE_DEFAULT_ONLY_DESTS)
+    for dest, val in vars(args).items():
+        if dest not in known_dests and val not in (None, False, "", 0, 0.0):
+            bad.append(f"--{dest.replace('_', '-')}")
+    return bad
+
+
+def _evaluate_engine(
+    args: argparse.Namespace,
+    *,
+    hub_spec: str | None = None,
+    gpu_facts: NativeGpuFacts | None = None,
+    native_dir: Path | None = None,
+    smi_runner: Callable[[list[str]], str] | None = None,
+    tuples: tuple[NativeTuple, ...] | None = None,
+) -> tuple[EngineDecision, dict[str, Any]]:
+    requested = getattr(args, "engine", None) or "auto"
+    backend = str(getattr(args, "backend", "cuda")).strip().lower()
+    eff_hub_spec = hub_spec if hub_spec is not None else getattr(args, "hub_spec", None)
+    meta: dict[str, Any] = {}
+
+    def decide(auto_reason: str, force_reason: str | None = None) -> tuple[EngineDecision, dict[str, Any]]:
+        if requested == "cuda-native":
+            return EngineDecision(requested, None, force_reason or auto_reason), meta
+        return EngineDecision(requested, "llama", auto_reason), meta
+
+    if requested == "llama":
+        return EngineDecision("llama", "llama", "forced_llama"), meta
+
+    if backend == "vulkan":
+        return decide("vulkan_backend", "native_requires_cuda")
+
+    if eff_hub_spec is not None:
+        return decide("hub_compat", "local_gguf_required")
+
+    model = getattr(args, "model", None)
+    model_path = Path(model) if model is not None else None
+    arch: str | None = None
+    layout: GgufLayout | None = None
+    if model_path is not None and model_path.is_file():
+        arch = read_gguf_architecture(model_path)
+        if arch is not None:
+            layout = read_gguf_layout(model_path)
+
+    if model_path is not None and _is_moe_local_model(
+        model_path, layout, arch, str(getattr(args, "model_family", "auto"))
+    ):
+        return decide("moe_model", "moe_unsupported")
+
+    active_tuples = tuple(r for r in (NATIVE_QUALIFIED_TUPLES if tuples is None else tuples) if r.enabled)
+    candidate_archs = {r.architecture for r in active_tuples} if active_tuples else set(NATIVE_CANDIDATE_ARCHS)
+    is_candidate = (
+        model_path is not None
+        and model_path.is_file()
+        and _SHARD_RE.search(model_path.name) is None
+        and arch is not None
+        and arch in candidate_archs
+        and layout is not None
+        and layout.architecture == arch
+        and int(layout.kv.get("split.count") or 1) == 1
+        and bool(layout.tensors)
+        and (layout.get("expert_count") or 0) <= 0
+        and not any(_EXPERT_TENSOR_RE.search(name) for name, _ in layout.tensors)
+    )
+    if not is_candidate:
+        return decide("unverified_model")
+
+    bad_opts = _native_unsupported_options(args, active_tuples)
+    if bad_opts:
+        meta["unsupported_options"] = bad_opts
+        return decide("unsupported_options")
+
+    if getattr(args, "dry_run", False) and gpu_facts is None:
+        return decide("dry_run_unverified")
+
+    if not active_tuples:
+        return decide("no_verified_tuple")
+
+    bundle_dir = _native_bundle_dir(native_dir)
+    if bundle_dir is None or not bundle_dir.is_dir():
+        return decide("artifact_missing")
+
+    verified_rows: list[NativeTuple] = []
+    bundle_detail = ""
+    for row in active_tuples:
+        ok, detail = _verify_native_bundle(bundle_dir, row)
+        if ok:
+            verified_rows.append(row)
+        elif not bundle_detail:
+            bundle_detail = detail
+    if not verified_rows:
+        meta["detail"] = bundle_detail
+        return decide("artifact_invalid")
+
+    facts = gpu_facts
+    if facts is None:
+        facts, probe_err = _query_native_gpu_facts(getattr(args, "gpu_index", None), smi_runner=smi_runner)
+        if facts is None:
+            return decide(probe_err)
+
+    first_fail = "unverified_device"
+    req_ctx = getattr(args, "ctx", None)
+    req_slots = 1 if getattr(args, "n_parallel", None) is None else int(args.n_parallel)
+    source_sha: str | None = None
+    sibling_tok = model_path.with_name("tokenizer.json")
+    sibling_tok_sha: str | None = None
+
+    for row in verified_rows:
+        if facts.is_wsl and row.os_name != "linux":
+            first_fail = "unsupported_os"
+            continue
+        if facts.os_name != row.os_name:
+            first_fail = "unsupported_os"
+            continue
+        if facts.arch != row.arch:
+            first_fail = "unsupported_arch"
+            continue
+        if facts.name != row.gpu_sku:
+            first_fail = "unsupported_gpu"
+            continue
+        if facts.sm_arch != row.sm_arch:
+            first_fail = "unsupported_sm"
+            continue
+        drv = _parse_driver_tuple(facts.driver)
+        if drv is None or drv < row.min_driver or (row.max_driver is not None and drv > row.max_driver):
+            first_fail = "unsupported_driver"
+            continue
+        if facts.vram_mib < row.min_vram_mib:
+            first_fail = "insufficient_vram"
+            continue
+        if row.min_free_vram_mib > 0 and facts.free_vram_mib < row.min_free_vram_mib:
+            first_fail = "insufficient_free_vram"
+            continue
+        if req_ctx != row.ctx_per_slot:
+            first_fail = "unsupported_context"
+            continue
+        if req_slots != row.slots:
+            first_fail = "unsupported_slots"
+            continue
+        if arch != row.architecture:
+            first_fail = "unverified_model"
+            continue
+        if source_sha is None:
+            try:
+                source_sha = _sha256_file(model_path)
+            except OSError:
+                return decide("unverified_model")
+        if source_sha != row.model_sha256:
+            first_fail = "source_sha256_mismatch"
+            continue
+        if sibling_tok.is_file():
+            if row.tokenizer_sha256 is None:
+                first_fail = "tokenizer_mismatch"
+                continue
+            if sibling_tok_sha is None:
+                try:
+                    sibling_tok_sha = _sha256_file(sibling_tok)
+                except OSError:
+                    first_fail = "tokenizer_mismatch"
+                    continue
+            if sibling_tok_sha != row.tokenizer_sha256:
+                first_fail = "tokenizer_mismatch"
+                continue
+        meta.update({"tuple_row": row, "bundle_dir": bundle_dir, "gpu_facts": facts})
+        reason = "forced_verified" if requested == "cuda-native" else "verified_tuple"
+        return EngineDecision(requested, "cuda-native", reason, artifact_id=row.artifact_id), meta
+
+    return decide(first_fail)
+
+
+def select_engine(
+    args: argparse.Namespace,
+    *,
+    hub_spec: str | None = None,
+    gpu_facts: NativeGpuFacts | None = None,
+    native_dir: Path | None = None,
+    smi_runner: Callable[[list[str]], str] | None = None,
+    tuples: tuple[NativeTuple, ...] | None = None,
+) -> EngineDecision:
+    decision, _ = _evaluate_engine(
+        args,
+        hub_spec=hub_spec,
+        gpu_facts=gpu_facts,
+        native_dir=native_dir,
+        smi_runner=smi_runner,
+        tuples=tuples,
+    )
+    return decision
+
+
+def _format_engine_decision(decision: EngineDecision, backend: str) -> str:
+    if decision.selected is None:
+        return (
+            f"[chonk] engine=none selected=none requested={decision.requested} "
+            f"backend={backend} reason={decision.reason}"
+        )
+    line = (
+        f"[chonk] engine={decision.selected} requested={decision.requested} "
+        f"backend={backend} reason={decision.reason}"
+    )
+    if decision.artifact_id:
+        line += f" artifact={decision.artifact_id}"
+    return line
+
+
+def _engine_refusal_message(decision: EngineDecision, meta: dict[str, Any]) -> str:
+    reason = decision.reason
+    if reason == "native_requires_cuda":
+        return "--engine cuda-native requires --backend cuda (not vulkan); use --engine llama or omit --engine"
+    if reason == "local_gguf_required":
+        return (
+            "--engine cuda-native requires a local GGUF file via -m <file.gguf> "
+            "(Hub requests stay on llama); download the file first or use --engine llama"
+        )
+    if reason == "moe_unsupported":
+        return "--engine cuda-native does not support MoE models; use --engine llama or --engine auto"
+    if reason == "unverified_model":
+        return "--engine cuda-native requires a verified local single-file candidate GGUF; use --engine llama or --engine auto"
+    if reason == "unsupported_options":
+        bad = ", ".join(meta.get("unsupported_options") or ())
+        return f"--engine cuda-native does not support options: {bad}; use --engine llama or remove conflicting options"
+    if reason == "dry_run_unverified":
+        return "--engine cuda-native cannot verify hardware in --dry-run; use --print-cmd on the target machine or --engine llama"
+    if reason == "no_verified_tuple":
+        return "--engine cuda-native has no qualified native tuple enabled in this release; use --engine llama or --engine auto"
+    if reason == "artifact_missing":
+        return "--engine cuda-native requires an installed optional native bundle at CHONK_NATIVE_DIR; install it or use --engine llama"
+    if reason == "artifact_invalid":
+        detail = meta.get("detail") or "invalid manifest or files"
+        return f"--engine cuda-native bundle verification failed ({detail}); reinstall the optional package or use --engine llama"
+    return f"--engine cuda-native refused ({reason}); use --engine llama or --engine auto"
+
+
+def build_native_plan(
+    args: argparse.Namespace,
+    decision: EngineDecision,
+    *,
+    tuple_row: NativeTuple,
+    bundle_dir: Path,
+    gpu_facts: NativeGpuFacts,
+    cache_dir: Path | None = None,
+) -> NativePlan:
+    os_name = gpu_facts.os_name
+    python_path = _safe_bundle_child(bundle_dir, tuple_row.python_relpath)
+    service_path = _safe_bundle_child(bundle_dir, tuple_row.service_relpath)
+    bin_path = _safe_bundle_child(bundle_dir, tuple_row.bin_relpath)
+    if python_path is None or service_path is None or bin_path is None:
+        raise LaunchConfigError("native bundle paths escape bundle directory")
+    model = Path(args.model)
+    host = str(getattr(args, "host", "127.0.0.1")).strip()
+    port = int(getattr(args, "port", 8080))
+    cmd = [
+        _target_path(python_path, os_name),
+        "-B",
+        _target_path(service_path, os_name),
+        "-m",
+        _target_path(model, os_name),
+        "--bin-dir",
+        _target_path(bin_path, os_name),
+        "--host",
+        host,
+        "--port",
+        str(port),
+        "--slots",
+        str(tuple_row.slots),
+        "--ctx",
+        str(tuple_row.ctx_per_slot),
+        "--preset",
+        "lossless",
+        "--no-draft",
+        "--attn-zenmargin",
+        "off",
+        "--model-name",
+        tuple_row.model_name,
+    ]
+    env = {"CUDA_VISIBLE_DEVICES": gpu_facts.uuid}
+    gpu = GpuInfo(
+        name=gpu_facts.name,
+        vram_mib=gpu_facts.vram_mib,
+        compute_cap=gpu_facts.compute_cap,
+        sm_arch=gpu_facts.sm_arch,
+        source="nvidia-smi",
+    )
+    eff_cache = cache_dir if cache_dir is not None else Path(os.path.abspath(Path("~/.cache/chonk/native").expanduser()))
+    plan = NativePlan(
+        decision=decision,
+        os_name=os_name,
+        backend="cuda",
+        gpu=gpu,
+        model=model,
+        ctx_per_slot=tuple_row.ctx_per_slot,
+        slots=tuple_row.slots,
+        artifact_id=tuple_row.artifact_id,
+        cmd=cmd,
+        env=env,
+        model_variant=tuple_row.model_name,
+        notes=(),
+        device_uuid=gpu_facts.uuid,
+        cache_dir=eff_cache,
+        bundle_dir=bundle_dir,
+    )
+    validate_native_plan(plan)
+    return plan
+
+
+def native_child_env(plan: NativePlan) -> dict[str, str]:
+    env: dict[str, str] = {}
+    for key in NATIVE_ENV_ALLOWLIST:
+        val = os.environ.get(key)
+        if val is not None:
+            env[key] = val
+    for key, val in plan.env.items():
+        if any(key.upper().startswith(prefix) for prefix in NATIVE_FORBIDDEN_ENV_PREFIXES):
+            raise LaunchConfigError(f"forbidden environment variable in native plan: {key}")
+        env[key] = val
+    return env
+
+
+def validate_native_plan(plan: NativePlan) -> None:
+    if plan.backend != "cuda":
+        raise LaunchConfigError("native plan requires backend='cuda'")
+    if plan.decision.selected != "cuda-native":
+        raise LaunchConfigError("native plan requires selected='cuda-native'")
+    if not plan.artifact_id or plan.artifact_id != plan.decision.artifact_id:
+        raise LaunchConfigError("native plan artifact_id mismatch")
+    if plan.slots < 1 or plan.ctx_per_slot <= 0:
+        raise LaunchConfigError("native plan requires positive slots and ctx_per_slot")
+    if "--no-draft" not in plan.cmd:
+        raise LaunchConfigError("native plan requires --no-draft")
+    for flag in NATIVE_FORBIDDEN_CLI_FLAGS:
+        if flag in plan.cmd:
+            raise LaunchConfigError(f"forbidden llama flag in native plan: {flag}")
+    if "--host" in plan.cmd:
+        hidx = plan.cmd.index("--host")
+        host_val = plan.cmd[hidx + 1].strip().lower() if hidx + 1 < len(plan.cmd) else ""
+        if host_val not in NATIVE_LOOPBACK_HOSTS:
+            raise LaunchConfigError(f"native plan requires loopback host, got {host_val!r}")
+    cuda_dev = plan.env.get("CUDA_VISIBLE_DEVICES", "").strip()
+    if not cuda_dev or "," in cuda_dev or cuda_dev == "-1":
+        raise LaunchConfigError("native plan requires a single verified CUDA_VISIBLE_DEVICES device")
+    for key in plan.env:
+        if any(key.upper().startswith(prefix) for prefix in NATIVE_FORBIDDEN_ENV_PREFIXES):
+            raise LaunchConfigError(f"forbidden environment variable in native plan: {key}")
+
+
+def native_plan_to_dict(plan: NativePlan) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "engine": plan.decision.selected,
+        "engine_requested": plan.decision.requested,
+        "engine_reason": plan.decision.reason,
+        "engine_artifact": plan.artifact_id,
+        "os": plan.os_name,
+        "backend": plan.backend,
+        "gpu": asdict(plan.gpu),
+        "cmd": list(plan.cmd),
+        "env": dict(plan.env),
+        "ctx_per_slot": plan.ctx_per_slot,
+        "slots": plan.slots,
+        "model_variant": plan.model_variant,
+    }
+    if plan.notes:
+        payload["notes"] = list(plan.notes)
+    return payload
+
+
+def plan_to_dict(
+    plan: LaunchPlan | NativePlan,
+    *,
+    decision: EngineDecision | None = None,
+    include_engine: bool = False,
+) -> dict[str, Any]:
+    if isinstance(plan, NativePlan):
+        return native_plan_to_dict(plan)
     payload: dict[str, Any] = {
         "os": plan.os_name,
         "backend": plan.backend,
@@ -3140,6 +4004,12 @@ def plan_to_dict(plan: LaunchPlan) -> dict[str, Any]:
         payload["notes"] = list(plan.notes)
     if plan.residency is not None:
         payload["residency"] = asdict(plan.residency)
+    if decision is not None and (include_engine or decision.selected == "cuda-native"):
+        payload["engine"] = decision.selected
+        payload["engine_requested"] = decision.requested
+        payload["engine_reason"] = decision.reason
+        if decision.artifact_id is not None:
+            payload["engine_artifact"] = decision.artifact_id
     return payload
 
 
@@ -3172,7 +4042,7 @@ def powershell_quote(token: str) -> str:
     return "'" + token.replace("'", "''") + "'"
 
 
-def format_shell_command(plan: LaunchPlan) -> str:
+def format_shell_command(plan: LaunchPlan | NativePlan) -> str:
     groups = group_cmd_args(plan.cmd[1:])
     if plan.os_name == "windows":
         env_lines = ["$env:" + k + " = '" + v.replace("'", "''") + "'" for k, v in plan.env.items()]
@@ -3499,15 +4369,27 @@ COMMAND_HELP = """commands (optional, all flags above also work with them):
   doctor                    check Python, llama-server, GPU, driver, RAM and disk without using the GPU
   clients NAME              print settings for openwebui, cline, claude-code or openai
 
-MODEL is nemochonk, nemo422b, qwen4, cascade3, ornith15, glm47flash, glm54, hy41flash, or a Hugging Face owner/repo.
+MODEL is nemochonk, nemo422b, qwen4, cascade3, ornith15, glm47flash, glm54, hy41flash, ling33, or a Hugging Face owner/repo.
 Add :QUANT to pick a file, for example: run qwen4:Q6_K
+Use --engine auto|cuda-native|llama to select the server engine (default: auto).
 """
 HF_URL = "https://huggingface.co"
 _HF_FLAG_RE = re.compile(r"--?hf")
 _HF_REPO_RE = re.compile(r"(\w[\w.-]*/\w[\w.-]*)(?::([\w.-]+))?", re.ASCII)
+_SOURCE_REPO_RE = re.compile(r"\w[\w.-]*/\w[\w.-]*", re.ASCII)
+_REVISION_RE = re.compile(r"[0-9a-f]{40}", re.ASCII)
 # Files next to a model that are not the model. A quant tag alone would match some of them.
-_COMPANION_RE = re.compile(r"mmproj|imatrix|(^|/)(mtp-|dflash|dfly|draft|eagle3|adapters/|lora)|[-_.]draft[-_.]|[-_.]dfly|(?:^|[-_./])dspark(?:[-_./]|$)", re.IGNORECASE)
+_COMPANION_RE = re.compile(
+    r"mmproj|imatrix|(^|/)(mtp-|dflash|dfly|draft|eagle3|adapters/|lora)|[-_.]draft[-_.]|[-_.]dfly|(?:^|[-_./])(?:dspark|dflash-?2?)(?=[-_./]|$)",
+    re.IGNORECASE,
+)
 _SHARD_RE = re.compile(r"-(\d{5})-of-(\d{5})(?=\.gguf$)", re.IGNORECASE)
+PENDING_MODEL_ALIASES: frozenset[str] = frozenset({
+    "deepseek41",
+    "deepseekv41",
+    "deepseekv41flash",
+    "deepseek41flash",
+})
 
 
 @dataclass(frozen=True)
@@ -3517,6 +4399,16 @@ class HubFile:
     sha256: str | None = None
     tag: str = ""
     env: tuple[tuple[str, str], ...] = ()
+    source_repo: str | None = None
+    revision: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.source_repo is not None:
+            if not _SOURCE_REPO_RE.fullmatch(self.source_repo) or ".." in self.source_repo:
+                raise LaunchConfigError(f"invalid source_repo '{self.source_repo}'")
+        if self.revision is not None:
+            if not _REVISION_RE.fullmatch(self.revision):
+                raise LaunchConfigError(f"invalid revision '{self.revision}'")
 
 
 @dataclass(frozen=True)
@@ -3527,6 +4419,9 @@ class ModelPack:
     draft: HubFile | None = None
     host_table: HubFile | None = None  # replaces shard 2 and stays in RAM (--ple)
     default_quant: str = ""  # fallback quant when files is empty
+    auto_draft: bool = True
+    aliases: tuple[str, ...] = ()
+    managed_draft: ManagedDraftSpec | None = None
 
 
 # Sizes and SHA-256 values match the README tables. The host table hash comes from the Hub.
@@ -3581,13 +4476,41 @@ MODEL_PACKS: tuple[ModelPack, ...] = (
         "glm54",
         "V3sr/GLM-5.4-chonk-GGUF",
         (),
+        draft=HubFile(
+            "GLM-5.4-DFlash2-Q4_K_M.gguf",
+            1132707904,
+            "d3aec27c61ea442efaf8ab9801edc056153b466ce00758187a4955567f03d4c5",
+            "Q4_K_M",
+            source_repo="V3sr/GLM-5.4-DFlash2-chonk-GGUF",
+            revision="28c03d0298a5db2a30f9bdc02c2954b77cfb7915",
+        ),
         default_quant="IQ2_XS",
+        auto_draft=False,
+        managed_draft=ManagedDraftSpec("glm-loop", "dflash", "draft-dflash2", "selector_hidden.weight", 8),
     ),
     ModelPack(
         "nemo422b",
         "V3sr/NemoChonk-Flash-422B-A24B-chonk-GGUF",
         (),
         default_quant="IQ2_M",
+        auto_draft=False,
+    ),
+    ModelPack(
+        "ling33",
+        "V3sr/Ling-3.3-flash-chonk-GGUF",
+        (),
+        draft=HubFile(
+            "Ling-3.3-flash-dspark-Q4_K_M.gguf",
+            3941250496,
+            "fe1f3cecf7923b8d93dd584f56a9132cb7dee2fa6b066f23bdebb5b2c69a2f86",
+            "Q4_K_M",
+            source_repo="V3sr/Ling-3.3-flash-dspark-chonk-GGUF",
+            revision="1bc644c7ff3626e38b298602561016ce16656721",
+        ),
+        default_quant="IQ2_XS",
+        auto_draft=False,
+        aliases=("ling-3.3", "ling-3.3-flash", "ling33flash"),
+        managed_draft=ManagedDraftSpec("bailingmoe3", "dflash", "draft-dspark", "markov_w1.weight", 5),
     ),
 )
 
@@ -3607,15 +4530,35 @@ class HubModel:
     draft: HubFile | None = None
     host_table: HubFile | None = None
     notes: tuple[str, ...] = ()
+    models_root: Path | None = None
+    managed_draft: ManagedDraftSpec | None = None
 
     def all_files(self) -> tuple[HubFile, ...]:
         return self.files + tuple(f for f in (self.host_table, self.draft) if f is not None)
 
+    def repo_for(self, file: HubFile) -> str:
+        return file.source_repo or self.repo
+
+    def folder_for(self, file: HubFile) -> Path:
+        source_repo = self.repo_for(file)
+        if source_repo == self.repo:
+            return self.folder
+        if not _SOURCE_REPO_RE.fullmatch(source_repo) or ".." in source_repo:
+            raise LaunchConfigError(f"invalid source repository '{source_repo}'")
+        root = self.models_root if self.models_root is not None else self.folder.parent.parent
+        target = root.joinpath(*source_repo.split("/"))
+        try:
+            target.resolve(strict=False).relative_to(root.resolve(strict=False))
+        except ValueError as exc:
+            raise LaunchConfigError(f"source repository path escapes models root: {source_repo}") from exc
+        return target
+
     def path(self, file: HubFile) -> Path:
-        return self.folder / file.name
+        return self.folder_for(file) / file.name
 
     def url(self, file: HubFile) -> str:
-        return f"{HF_URL}/{self.repo}/resolve/main/{urllib.request.quote(file.name)}"
+        rev = file.revision or "main"
+        return f"{HF_URL}/{self.repo_for(file)}/resolve/{rev}/{urllib.request.quote(file.name)}"
 
     def finish_plan(self, plan: LaunchPlan) -> LaunchPlan:
         env, cmd = {**plan.env, **dict(self.files[0].env)}, list(plan.cmd)
@@ -3628,10 +4571,23 @@ class HubModel:
         return replace(plan, env=env, cmd=cmd)
 
     def to_dict(self) -> dict[str, Any]:
+        entries: list[dict[str, Any]] = []
+        for f in self.all_files():
+            item: dict[str, Any] = {
+                "name": f.name,
+                "url": self.url(f),
+                "size": f.size,
+                "sha256": f.sha256,
+                "path": str(self.path(f)),
+            }
+            if f.source_repo is not None:
+                item["repo"] = f.source_repo
+            if f.revision is not None:
+                item["revision"] = f.revision
+            entries.append(item)
         return {
             "repo": self.repo, "quant": self.quant, "folder": str(self.folder), "notes": list(self.notes),
-            "files": [{"name": f.name, "url": self.url(f), "size": f.size, "sha256": f.sha256, "path": str(self.path(f))}
-                      for f in self.all_files()],
+            "files": entries,
         }
 
     def describe(self) -> str:
@@ -3704,12 +4660,43 @@ def _pick_pack_file(pack: ModelPack, quant: str) -> HubFile | None:
     return next((f for test in tests for f in pack.files if test(f.tag.lower())), None)
 
 
+def _preflight_companion_metadata(draft: HubFile) -> None:
+    if draft.source_repo is None:
+        return
+    listing = _hub_listing(draft.source_repo, revision=draft.revision or "main")
+    found = next((f for f in listing if f.name == draft.name), None)
+    if found is None:
+        raise LaunchConfigError(
+            f"companion draft '{draft.name}' not found in {draft.source_repo}@{draft.revision or 'main'}"
+        )
+    if draft.size is not None and found.size != draft.size:
+        raise LaunchConfigError(
+            f"companion draft size mismatch for {draft.name} in {draft.source_repo}: "
+            f"expected {draft.size}, got {found.size}"
+        )
+    if draft.sha256 is not None and found.sha256 != draft.sha256:
+        raise LaunchConfigError(
+            f"companion draft SHA-256 mismatch for {draft.name} in {draft.source_repo}: "
+            f"expected {draft.sha256}, got {found.sha256}"
+        )
+
+
 def resolve_hub_model(spec: str, args: argparse.Namespace, *, offline: bool) -> HubModel:
     """Find the files for an alias or OWNER/REPO, each with an optional :QUANT. Offline never uses the network."""
     aliases = {pack.alias: pack for pack in MODEL_PACKS}
+    alias_lookup: dict[str, ModelPack] = {}
+    for pack in MODEL_PACKS:
+        for alias_name in (pack.alias, *pack.aliases):
+            alias_lookup[re.sub(r"[-_.]", "", alias_name.lower())] = pack
     text = re.sub(r"^(https?://)?(huggingface\.co|hf\.co)/", "", spec.strip()).rstrip("/")
     name, _, quant = text.partition(":")
-    pack = aliases.get(re.sub(r"[-_.]", "", name.lower())) if "/" not in name else None
+    norm_name = re.sub(r"[-_.]", "", name.lower())
+    if "/" not in name and norm_name in PENDING_MODEL_ALIASES:
+        raise LaunchConfigError(
+            f"model pack '{name}' is not published yet (repository is not publicly available). "
+            "Use -m <local.gguf> or -hf OWNER/REPO:QUANT once published."
+        )
+    pack = alias_lookup.get(norm_name) if "/" not in name else None
     match = _HF_REPO_RE.fullmatch(f"{pack.repo}:{quant}" if pack and quant else pack.repo if pack else text)
     if match is None:
         raise LaunchConfigError(
@@ -3717,31 +4704,56 @@ def resolve_hub_model(spec: str, args: argparse.Namespace, *, offline: bool) -> 
     repo, quant = match.group(1), match.group(2) or ""
     pack = pack or next((p for p in MODEL_PACKS if p.repo.lower() == repo.lower()), None)
     repo = pack.repo if pack else repo
-    folder = _models_dir(args).joinpath(*repo.split("/"))
-    draft = pack.draft if pack and not args.no_draft and args.draft is None and (args.n_parallel or 1) <= 16 else None
+    models_root = _models_dir(args)
+    folder = models_root.joinpath(*repo.split("/"))
+    draft: HubFile | None = None
+    if pack and pack.draft is not None and not args.no_draft and args.draft is None:
+        if pack.auto_draft or args.force_draft:
+            if (args.n_parallel or 1) > 16:
+                if args.force_draft:
+                    raise LaunchConfigError("--force-draft requires -np <= 16. More slots leave no room for draft tokens.")
+            else:
+                draft = pack.draft
+    managed_draft = pack.managed_draft if pack is not None and draft is not None else None
     if pack and pack.files:
         known = _pick_pack_file(pack, quant) if quant else pack.files[0]
         if known is not None:
-            return HubModel(repo, known.tag, folder, (known,), draft, pack.host_table)
+            return HubModel(repo, known.tag, folder, (known,), draft, pack.host_table, (), models_root, managed_draft)
     eff_quant = quant or (pack.default_quant if pack and pack.default_quant else "")
     if offline:
+        if pack and pack.alias == "ling33" and eff_quant.lower() == "iq2_xs":
+            preview_files = tuple(
+                HubFile(f"Ling-3.3-flash-IQ2_XS-Q6p-{i:05d}-of-00014.gguf") for i in range(1, 15)
+            )
+            notes = (
+                "Note: the 14 split file names are an unverified offline preview, because this command does not use "
+                "the network. A real run asks Hugging Face.",
+            )
+            return HubModel(repo, eff_quant, folder, preview_files, draft, None, notes, models_root, managed_draft)
         stem = re.sub(r"(-chonk)?[-_.]GGUF$", "", repo.split("/")[1], flags=re.IGNORECASE)
-        notes = ["Note: the file name is a guess, because this command does not use the network. A real run asks Hugging Face."]
+        notes_list = ["Note: the file name is a guess, because this command does not use the network. A real run asks Hugging Face."]
         if pack and pack.files:
             tags = ", ".join(f.tag for f in pack.files)
-            notes.insert(0, f"WARNING: {quant} is not in the list of files for this repository. Known: {tags}")
+            notes_list.insert(0, f"WARNING: {quant} is not in the list of files for this repository. Known: {tags}")
         guess = HubFile(f"{stem}-{eff_quant or 'Q4_K_M'}.gguf")
-        return HubModel(repo, eff_quant or "Q4_K_M", folder, (guess,), draft, None, tuple(notes))
+        return HubModel(repo, eff_quant or "Q4_K_M", folder, (guess,), draft, None, tuple(notes_list), models_root, managed_draft)
     listing = _hub_listing(repo)
     files, tag = _select_hub_files(repo, eff_quant, listing, split_ok=pack is not None and pack.host_table is not None)
-    if draft is not None and draft.sha256 is None:
+    if draft is not None and draft.source_repo is not None:
+        _preflight_companion_metadata(draft)
+    elif draft is not None and draft.sha256 is None:
         by_name = {f.name: f for f in listing}
         draft = by_name.get(draft.name) or next(
             (f for f in listing if f.name.lower().endswith(".gguf") and is_dfly21_draft(f.name)),
             draft,
         )
-    table = pack.host_table if pack and _SHARD_RE.search(files[0].name) and len(files) == 1 else None
-    return HubModel(repo, tag, folder, files, draft, table)
+    first_shard = _SHARD_RE.search(files[0].name)
+    table = (
+        pack.host_table
+        if pack and first_shard and len(files) == 1 and int(first_shard.group(1)) == 1 and int(first_shard.group(2)) == 2
+        else None
+    )
+    return HubModel(repo, tag, folder, files, draft, table, (), models_root, managed_draft)
 
 
 def _select_hub_files(repo: str, quant: str, listing: list[HubFile], *, split_ok: bool) -> tuple[tuple[HubFile, ...], str]:
@@ -3758,10 +4770,34 @@ def _select_hub_files(repo: str, quant: str, listing: list[HubFile], *, split_ok
         problem = "has more than one file" if hits else "has no file"
         raise LaunchConfigError(f"{repo} {problem} for '{want or 'GGUF'}'. Add :QUANT for one of these:\n  {names}")
     files = models[hits[0]]
-    shard = _SHARD_RE.search(files[0].name)
-    if shard and len(files) != int(shard.group(2)) and not split_ok:
-        raise LaunchConfigError(f"{repo} has only {len(files)} of {int(shard.group(2))} parts of {hits[0]}")
-    return tuple(files), want or "GGUF"
+    parsed = [(f, _SHARD_RE.search(f.name)) for f in files]
+    shard_matches = [(f, m) for f, m in parsed if m is not None]
+    if not shard_matches:
+        if len(files) != 1:
+            raise LaunchConfigError(f"{repo} has duplicate files for {hits[0]}")
+        return tuple(files), want or "GGUF"
+    if len(shard_matches) != len(files):
+        raise LaunchConfigError(f"{repo} mixes split and unsplit files for {hits[0]}")
+    prefixes = {f.name[:m.start()] for f, m in shard_matches}
+    if len(prefixes) != 1:
+        raise LaunchConfigError(f"{repo} has mismatched shard prefixes for {hits[0]}")
+    totals = {int(m.group(2)) for _, m in shard_matches}
+    if len(totals) != 1:
+        raise LaunchConfigError(f"{repo} has inconsistent shard totals for {hits[0]}")
+    total = next(iter(totals))
+    if total < 1:
+        raise LaunchConfigError(f"{repo} has invalid shard total 0 for {hits[0]}")
+    parts = [int(m.group(1)) for _, m in shard_matches]
+    if any(idx < 1 or idx > total for idx in parts):
+        raise LaunchConfigError(f"{repo} has out-of-range shard index for {hits[0]}")
+    if len(set(parts)) != len(parts):
+        raise LaunchConfigError(f"{repo} has duplicate shard index for {hits[0]}")
+    ordered = tuple(f for f, _ in sorted(shard_matches, key=lambda pair: int(pair[1].group(1))))
+    if split_ok and parts == [1]:
+        return ordered, want or "GGUF"
+    if sorted(parts) != list(range(1, total + 1)):
+        raise LaunchConfigError(f"{repo} has only {len(parts)} of {total} parts of {hits[0]}")
+    return ordered, want or "GGUF"
 
 
 def _hub_request(url: str, headers: dict[str, str] | None = None) -> urllib.request.Request:
@@ -3778,11 +4814,43 @@ def _hub_http_error(repo: str, exc: urllib.error.HTTPError) -> LaunchConfigError
     return LaunchConfigError(f"Hugging Face answered HTTP {exc.code} for {repo}. Try again later.")
 
 
-def _hub_listing(repo: str) -> list[HubFile]:
+def _next_hub_link(headers: Any) -> str | None:
+    if headers is None:
+        return None
+    link = headers.get("Link") if hasattr(headers, "get") else None
+    if not link:
+        return None
+    for part in str(link).split(","):
+        if 'rel="next"' in part or "rel=next" in part:
+            m = re.search(r"<([^>]+)>", part)
+            if m:
+                next_url = m.group(1).strip()
+                if not next_url.startswith(f"{HF_URL}/"):
+                    raise LaunchConfigError(f"untrusted Hub pagination link: {next_url}")
+                return next_url
+    return None
+
+
+def _hub_listing(repo: str, *, revision: str = "main") -> list[HubFile]:
+    url: str | None = f"{HF_URL}/api/models/{repo}/tree/{revision}?recursive=true"
+    files: list[HubFile] = []
+    pages = 0
     try:
-        with urllib.request.urlopen(_hub_request(f"{HF_URL}/api/models/{repo}/tree/main?recursive=true"), timeout=30) as resp:
-            entries = json.load(resp)
-        files = [HubFile(e["path"], e.get("size"), (e.get("lfs") or {}).get("oid")) for e in entries if e.get("type") == "file"]
+        while url is not None:
+            pages += 1
+            if pages > 50:
+                raise LaunchConfigError(f"too many paginated Hub listing pages for {repo}")
+            with urllib.request.urlopen(_hub_request(url), timeout=30) as resp:
+                entries = json.load(resp)
+                next_url = _next_hub_link(getattr(resp, "headers", None))
+            files.extend(
+                HubFile(e["path"], e.get("size"), (e.get("lfs") or {}).get("oid"))
+                for e in entries
+                if e.get("type") == "file"
+            )
+            url = next_url
+    except LaunchConfigError:
+        raise
     except urllib.error.HTTPError as exc:
         raise _hub_http_error(repo, exc) from exc
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
@@ -3803,18 +4871,32 @@ def _free_disk(folder: Path) -> int:
     return shutil.disk_usage(next(p for p in (folder, *folder.parents) if p.exists())).free
 
 
+def _fs_key(folder: Path) -> Any:
+    ancestor = next((p for p in (folder, *folder.parents) if p.exists()), folder)
+    try:
+        return ancestor.stat().st_dev
+    except OSError:
+        return str(ancestor.anchor or ancestor)
+
+
 def preflight_download(hub: HubModel, plan: LaunchPlan) -> None:
     """Fail before a long download when the launch cannot work anyway."""
     if not Path(plan.cmd[0]).is_file():
         raise LaunchConfigError(f"server binary not found: {plan.cmd[0]} (pass --bin-dir, or run: chonk doctor)")
-    need = 0
+    needs_by_fs: dict[Any, tuple[Path, int]] = {}
     for f in hub.all_files():
-        have = next((p.stat().st_size for p in (hub.path(f), _part_path(hub.path(f))) if p.exists()), 0)
-        need += max(0, (f.size or 0) - have)
-    free = _free_disk(hub.folder)
-    if need and free < need + GIB:
-        raise LaunchConfigError(
-            f"not enough disk space in {hub.folder}: the download needs {_gib(need)}, {_gib(free)} is free. Pass --models-dir.")
+        fpath = hub.path(f)
+        folder = hub.folder_for(f)
+        have = next((p.stat().st_size for p in (fpath, _part_path(fpath)) if p.exists()), 0)
+        need = max(0, (f.size or 0) - have)
+        key = _fs_key(folder)
+        rep, prev = needs_by_fs.get(key, (folder, 0))
+        needs_by_fs[key] = (rep, prev + need)
+    for folder, need in needs_by_fs.values():
+        free = _free_disk(folder)
+        if need and free < need + GIB:
+            raise LaunchConfigError(
+                f"not enough disk space in {folder}: the download needs {_gib(need)}, {_gib(free)} is free. Pass --models-dir.")
 
 
 def _part_path(path: Path) -> Path:
@@ -3825,7 +4907,10 @@ def _verify_file(path: Path, file: HubFile) -> None:
     """Raise if size or SHA-256 differ. A marker file saves reading an unchanged file again."""
     stat = path.stat()
     marker = path.with_name(path.name + ".verified")
-    stamp = f"{file.sha256} {stat.st_size} {stat.st_mtime_ns}"
+    if file.source_repo or file.revision:
+        stamp = f"{file.source_repo or ''}@{file.revision or 'main'} {file.sha256} {stat.st_size} {stat.st_mtime_ns}"
+    else:
+        stamp = f"{file.sha256} {stat.st_size} {stat.st_mtime_ns}"
     if file.size is not None and stat.st_size != file.size:
         raise LaunchConfigError(f"{path} has {stat.st_size} bytes instead of {file.size}")
     if file.sha256 is None:
@@ -3869,7 +4954,7 @@ def _fetch_with_urllib(hub: HubModel, file: HubFile, part: Path) -> None:
             problem: Exception = OSError("the connection closed early")
         except urllib.error.HTTPError as exc:
             if exc.code < 500 and exc.code != 429:
-                raise _hub_http_error(hub.repo, exc) from exc
+                raise _hub_http_error(hub.repo_for(file), exc) from exc
             problem = exc
         except (OSError, http.client.HTTPException) as exc:
             problem = exc
@@ -3896,9 +4981,12 @@ def download_hub_model(hub: HubModel) -> None:
             tool = None if part.exists() else shutil.which("hf") or shutil.which("huggingface-cli")
             if tool is not None:
                 # The tool resumes on its own, in the .cache folder below staging.
-                staging = hub.folder / ".incoming"
-                ran = subprocess.run([tool, "download", hub.repo, file.name, "--local-dir", str(staging)],
-                                     stdout=subprocess.DEVNULL, check=False)
+                staging = hub.folder_for(file) / ".incoming"
+                dl_cmd = [tool, "download", hub.repo_for(file), file.name]
+                if file.revision:
+                    dl_cmd.extend(["--revision", file.revision])
+                dl_cmd.extend(["--local-dir", str(staging)])
+                ran = subprocess.run(dl_cmd, stdout=subprocess.DEVNULL, check=False)
                 fetched = staging / file.name
                 if ran.returncode != 0 or not fetched.is_file():
                     print("[chonk] the Hugging Face tool failed, downloading directly", file=sys.stderr)
@@ -3939,8 +5027,15 @@ def running_server_ctx(host: str, port: int) -> int | None:
         return None
 
 
-def endpoint_banner(plan: LaunchPlan, args: argparse.Namespace) -> str:
+def endpoint_banner(plan: LaunchPlan | NativePlan, args: argparse.Namespace) -> str:
     root = client_base_url(args.host, args.port)
+    if isinstance(plan, NativePlan):
+        return (
+            "[chonk] endpoints, ready when the server reports that it is listening:\n"
+            f"  OpenAI API:    {root}/v1\n"
+            f"  Models:        {root}/v1/models\n"
+            f"  Health:        {root}/health"
+        )
     claude = build_client_config("claude-code", host=args.host, port=args.port, model=args.model, os_name=plan.os_name,
                                  slot_ctx=_slot_ctx(plan))
     return (
@@ -4018,12 +5113,56 @@ def run_doctor(args: argparse.Namespace) -> int:
     if args.backend != "vulkan":
         rows.append(("info", f"Vulkan loader: {'found' if vulkan else 'not found'} (only needed for --backend vulkan)", ""))
 
+    active_tuples = tuple(r for r in NATIVE_QUALIFIED_TUPLES if r.enabled)
+    bundle_dir = _native_bundle_dir()
+    if getattr(args, "engine", "auto") == "cuda-native":
+        if args.backend == "vulkan":
+            add(False, "native engine: --engine cuda-native requires --backend cuda", "Pass --backend cuda or omit --engine.")
+        elif not active_tuples:
+            add(False, "native engine: no qualified cuda-native tuple is enabled in this release",
+                "Use --engine llama or --engine auto.")
+        elif bundle_dir is None or not bundle_dir.is_dir():
+            add(False, "native engine: optional bundle not found at CHONK_NATIVE_DIR",
+                "Install the optional native bundle and set CHONK_NATIVE_DIR, or use --engine llama.")
+        else:
+            ok_any = False
+            detail = "invalid manifest or files"
+            for row in active_tuples:
+                ok, msg = _verify_native_bundle(bundle_dir, row)
+                if ok:
+                    ok_any = True
+                    add(True, f"native engine: verified bundle {row.artifact_id} in {bundle_dir}")
+                    break
+                detail = msg
+            if not ok_any:
+                add(False, f"native engine: bundle verification failed ({detail})",
+                    "Reinstall the optional native bundle or use --engine llama.")
+    elif args.backend != "vulkan":
+        if bundle_dir is not None and bundle_dir.is_dir():
+            rows.append(("info", f"optional native bundle dir: {bundle_dir} ({len(active_tuples)} enabled tuple(s))", ""))
+        else:
+            rows.append(("info", "optional native bundle: not installed (optional; llama engine is active)", ""))
+
     print("chonk doctor")
     for status, finding, fix in rows:
         print(f"  [{status:<4}] {finding}" + (f"\n         fix: {fix}" if fix else ""))
     failed = sum(status == "FAIL" for status, _, _ in rows)
     print(f"{failed} problem(s) to fix before a model can start." if failed else "Ready. Start a model with: chonk run nemochonk")
     return 1 if failed else 0
+
+
+class _ConsistentEngineAction(argparse.Action):
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
+        prev = getattr(namespace, self.dest, None)
+        if prev is not None and prev != values:
+            parser.error(f"conflicting --engine values: {prev!r} and {values!r}")
+        setattr(namespace, self.dest, values)
 
 
 def _np_arg(value: str) -> int:
@@ -4054,7 +5193,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--force-draft",
         action="store_true",
-        help="Force auto-attaching a pack drafter even on <= 24 GB GPU + >= 4-bit large MoE",
+        help="Force attaching a pack drafter (including opt-in cross-repo drafts or <= 24 GB GPU + >= 4-bit large MoE)",
     )
     p.add_argument("--bin-dir", type=Path, default=Path("./build/bin"), help="Directory containing llama-server binary")
     p.add_argument("-m", "--model", type=Path, default=None,
@@ -4072,6 +5211,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--mmproj-on-demand", action="store_true", help="Free projector VRAM between images (requires --mmproj)")
     p.add_argument("--no-mmproj-offload", action="store_true", help="Keep the vision projector on CPU so the full MoE expert cache stays on GPU")
     p.add_argument("--backend", choices=BACKENDS, default="cuda", help="Execution backend (cuda|vulkan)")
+    p.add_argument("--engine", action=_ConsistentEngineAction, choices=ENGINES, default=None, help="Server engine (default: auto)")
     p.add_argument("--os", dest="os_override", choices=("auto", *OS_CHOICES), default="auto", help="Target OS profile")
     p.add_argument("--model-family", choices=("auto", *MODEL_FAMILIES, *_VARIANTS_BY_NAME), default="auto",
                    help="MoE model family, or one model that --preset tunes for")
@@ -4243,6 +5383,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--skip-ram-check", action="store_true", help="Launch even if free host RAM looks too small for the model")
     # Installed shims put --bin-dir before the command, so commands and flags can come in any order.
     args = p.parse_intermixed_args(argv)
+    args.engine_explicit = args.engine is not None
+    args.engine = args.engine or "auto"
     _apply_command(p, args)
     if args.command == "doctor":
         return args
@@ -4320,12 +5462,75 @@ def _plan_from_args(args: argparse.Namespace, hub: HubModel | None) -> LaunchPla
         force_draft=args.force_draft,
         force_host_tier=args.force_host_tier,
         quant_tag=hub.quant if hub is not None else "",
+        managed_draft=hub.managed_draft if hub is not None else None,
     )
     return plan if hub is None else hub.finish_plan(plan)
 
 
-def _slot_ctx(plan: LaunchPlan) -> int | None:
+def plan_for_engine(
+    args: argparse.Namespace,
+    hub: HubModel | None,
+    decision: EngineDecision,
+    *,
+    native_ctx: dict[str, Any] | None = None,
+) -> LaunchPlan | NativePlan:
+    if decision.selected is None:
+        raise LaunchConfigError(_engine_refusal_message(decision, native_ctx or {}))
+    if decision.selected == "cuda-native":
+        ctx = native_ctx or {}
+        tuple_row = ctx.get("tuple_row")
+        bundle_dir = ctx.get("bundle_dir")
+        gpu_facts = ctx.get("gpu_facts")
+        if tuple_row is None or bundle_dir is None or gpu_facts is None:
+            raise LaunchConfigError("missing verified native tuple context")
+        return build_native_plan(
+            args,
+            decision,
+            tuple_row=tuple_row,
+            bundle_dir=bundle_dir,
+            gpu_facts=gpu_facts,
+        )
+    return _plan_from_args(args, hub)
+
+
+def _check_native_prelaunch(
+    plan: NativePlan,
+    tuple_row: NativeTuple | None,
+    gpu_facts: NativeGpuFacts | None,
+    *,
+    skip_ram_check: bool = False,
+) -> None:
+    if plan.bundle_dir is not None and tuple_row is not None:
+        ok, detail = _verify_native_bundle(plan.bundle_dir, tuple_row)
+        if not ok:
+            raise LaunchConfigError(f"native bundle check failed before launch: {detail}")
+    if tuple_row is not None:
+        if not skip_ram_check and tuple_row.min_host_ram_bytes > 0:
+            avail_ram = read_mem_available_bytes()
+            if avail_ram is not None and avail_ram < tuple_row.min_host_ram_bytes:
+                raise LaunchConfigError(
+                    f"not enough free RAM for native engine: needs {_gib(tuple_row.min_host_ram_bytes)}, "
+                    f"available {_gib(avail_ram)}"
+                )
+        if tuple_row.min_cache_disk_bytes > 0 and plan.cache_dir is not None:
+            free_disk = _free_disk(plan.cache_dir)
+            if free_disk < tuple_row.min_cache_disk_bytes:
+                raise LaunchConfigError(
+                    f"not enough disk space in {plan.cache_dir}: needs {_gib(tuple_row.min_cache_disk_bytes)}, "
+                    f"available {_gib(free_disk)}"
+                )
+        if tuple_row.min_free_vram_mib > 0 and gpu_facts is not None:
+            if gpu_facts.free_vram_mib < tuple_row.min_free_vram_mib:
+                raise LaunchConfigError(
+                    f"not enough free VRAM for native engine: needs {tuple_row.min_free_vram_mib} MiB, "
+                    f"available {gpu_facts.free_vram_mib:.0f} MiB"
+                )
+
+
+def _slot_ctx(plan: LaunchPlan | NativePlan) -> int | None:
     """Context of one slot, which is what a client can use."""
+    if isinstance(plan, NativePlan):
+        return plan.ctx_per_slot if plan.ctx_per_slot > 0 else None
     total_ctx = int(plan.cmd[plan.cmd.index("-c") + 1])
     return total_ctx // plan.profile.default_n_parallel if total_ctx > 0 else None
 
@@ -4338,6 +5543,8 @@ def main(argv: list[str] | None = None) -> int:
         return run_doctor(args)
     client_config: dict[str, str] | None = None
     hub: HubModel | None = None
+    decision: EngineDecision | None = None
+    native_ctx: dict[str, Any] = {}
     try:
         if args.print_client_config is not None:
             client_config = build_client_config(
@@ -4351,60 +5558,67 @@ def main(argv: list[str] | None = None) -> int:
             if _client_config_only(args):
                 print(client_config["text"])
                 return 0
+        decision, native_ctx = _evaluate_engine(args)
+        print(_format_engine_decision(decision, args.backend.strip().lower()), file=sys.stderr)
+        if decision.selected is None:
+            raise LaunchConfigError(_engine_refusal_message(decision, native_ctx))
         explicit_draft = args.draft is not None
         draft_guard_note: str | None = None
         plan_only = args.dry_run or args.print_cmd or client_config is not None
-        if args.hub_spec is not None:
-            hub = resolve_hub_model(args.hub_spec, args, offline=plan_only)
-            args.model = hub.path(hub.files[0])
-            if hub.draft is not None:
-                args.draft = hub.path(hub.draft)
-        if hub is not None and hub.draft is not None and not explicit_draft:
-            mask = os.environ.get("CUDA_VISIBLE_DEVICES", "0") if args.gpu_index is None else str(args.gpu_index)
-            probe_gpu = detect_gpu(
-                backend=args.backend.strip().lower(),
-                vram_gib=args.vram_gib,
-                vram_tier=args.vram_tier,
-                gpu_index=mask.split(",", 1)[0].strip(),
-                dry_run=args.dry_run,
-            )
-            eff_family = detect_model_family(args.model, args.model_family)
-            identity = read_gguf_identity(args.model)
-            known = detect_model_variant(args.model, args.model_family, identity)
-            if args.preset is not None and args.model_family.strip().lower() == "auto":
-                if known is not None:
-                    eff_family = known.family
-                elif eff_family == "nemochonk":
-                    eff_family = "generic"
-            gguf_arch = identity.architecture or read_gguf_architecture(args.model)
-            large_moe = is_large_nvme_moe(eff_family, known, gguf_arch)
-            wide_quant = is_four_bit_or_wider_moe(args.model, quant_tag=hub.quant)
-            suppress, guard_note = should_suppress_auto_draft(
-                vram_gib=probe_gpu.vram_mib / 1024.0,
-                large_moe=large_moe,
-                wide_quant=wide_quant,
-                explicit_draft=False,
-                force_draft=args.force_draft,
-                kld_verified_coprune=False,
-            )
-            if suppress:
-                hub = replace(hub, draft=None)
-                args.draft = None
-                draft_guard_note = guard_note
-        plan = _plan_from_args(args, hub)
-        if draft_guard_note:
-            plan = replace(plan, notes=(*plan.notes, draft_guard_note))
-        if hub is not None and not plan_only:
-            # The first plan caught bad flags and a missing GPU. Now the header can size the real one.
-            preflight_download(hub, plan)
-            download_hub_model(hub)
-            plan = _plan_from_args(args, hub)
+        if decision.selected == "cuda-native":
+            plan: LaunchPlan | NativePlan = plan_for_engine(args, None, decision, native_ctx=native_ctx)
+        else:
+            if args.hub_spec is not None:
+                hub = resolve_hub_model(args.hub_spec, args, offline=plan_only)
+                args.model = hub.path(hub.files[0])
+                if hub.draft is not None:
+                    args.draft = hub.path(hub.draft)
+            if hub is not None and hub.draft is not None and not explicit_draft:
+                mask = os.environ.get("CUDA_VISIBLE_DEVICES", "0") if args.gpu_index is None else str(args.gpu_index)
+                probe_gpu = detect_gpu(
+                    backend=args.backend.strip().lower(),
+                    vram_gib=args.vram_gib,
+                    vram_tier=args.vram_tier,
+                    gpu_index=mask.split(",", 1)[0].strip(),
+                    dry_run=args.dry_run,
+                )
+                eff_family = detect_model_family(args.model, args.model_family)
+                identity = read_gguf_identity(args.model)
+                known = detect_model_variant(args.model, args.model_family, identity)
+                if args.preset is not None and args.model_family.strip().lower() == "auto":
+                    if known is not None:
+                        eff_family = known.family
+                    elif eff_family == "nemochonk":
+                        eff_family = "generic"
+                gguf_arch = identity.architecture or read_gguf_architecture(args.model)
+                large_moe = is_large_nvme_moe(eff_family, known, gguf_arch)
+                wide_quant = is_four_bit_or_wider_moe(args.model, quant_tag=hub.quant)
+                suppress, guard_note = should_suppress_auto_draft(
+                    vram_gib=probe_gpu.vram_mib / 1024.0,
+                    large_moe=large_moe,
+                    wide_quant=wide_quant,
+                    explicit_draft=False,
+                    force_draft=args.force_draft,
+                    kld_verified_coprune=False,
+                )
+                if suppress:
+                    hub = replace(hub, draft=None, managed_draft=None)
+                    args.draft = None
+                    draft_guard_note = guard_note
+            plan = plan_for_engine(args, hub, decision)
             if draft_guard_note:
                 plan = replace(plan, notes=(*plan.notes, draft_guard_note))
+            if hub is not None and not plan_only:
+                preflight_download(hub, plan)
+                download_hub_model(hub)
+                plan = plan_for_engine(args, hub, decision)
+                if draft_guard_note:
+                    plan = replace(plan, notes=(*plan.notes, draft_guard_note))
         if client_config is not None:
             # The plan knows the final context, so the settings can name it.
+            client_model = Path(plan.model_variant) if isinstance(plan, NativePlan) else args.model
             client_config = build_client_config(
-                args.print_client_config, host=args.host, port=args.port, model=args.model, os_name=plan.os_name,
+                args.print_client_config, host=args.host, port=args.port, model=client_model, os_name=plan.os_name,
                 slot_ctx=_slot_ctx(plan),
             )
     except LaunchConfigError as exc:
@@ -4417,12 +5631,13 @@ def main(argv: list[str] | None = None) -> int:
             "local GPU, or pass --vram-gib.",
             file=sys.stderr,
         )
-    if plan.residency is not None:
+    if isinstance(plan, LaunchPlan) and plan.residency is not None:
         print(f"[chonk] residency: {plan.residency.reason}", file=sys.stderr)
     for note in plan.notes:
         print(note, file=sys.stderr)
 
-    payload = plan_to_dict(plan)
+    include_engine = bool(getattr(args, "engine_explicit", False)) or isinstance(plan, NativePlan)
+    payload = plan_to_dict(plan, decision=decision, include_engine=include_engine)
     if client_config is not None:
         payload["client_config"] = client_config
     if hub is not None:
@@ -4447,6 +5662,28 @@ def main(argv: list[str] | None = None) -> int:
 
     if plan_only:
         return 0
+
+    if isinstance(plan, NativePlan):
+        try:
+            _check_native_prelaunch(
+                plan,
+                native_ctx.get("tuple_row"),
+                native_ctx.get("gpu_facts"),
+                skip_ram_check=args.skip_ram_check,
+            )
+            merged_env = native_child_env(plan)
+            validate_native_plan(replace(plan, env=merged_env))
+            proc = subprocess.run(plan.cmd, env=merged_env, check=False)
+            return int(proc.returncode)
+        except LaunchConfigError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        except FileNotFoundError:
+            print(f"error: server binary not found: {plan.cmd[0]}", file=sys.stderr)
+            return 127
+        except OSError as exc:
+            print(f"error: failed to launch {plan.cmd[0]}: {exc}", file=sys.stderr)
+            return 1
 
     # Only a real launch is refused for lack of RAM. A printed plan is still useful.
     if not args.skip_ram_check:
