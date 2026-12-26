@@ -1,0 +1,367 @@
+import hashlib
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from scripts import check_chonk_delta as delta
+from scripts import chonk_mutants as mutants
+
+
+ROOT = Path(__file__).resolve().parents[1]
+MANIFEST = ROOT / "scripts/chonk_delta.json"
+M = json.loads(MANIFEST.read_text(encoding="ascii"))
+WORKFLOW = ROOT / ".github/workflows/ci-preflight.yml"
+PATCH = ROOT / "patches/chonk-v2.4.patch"
+SLOT = M["slots"][0]
+COPY = "CHONK_SUFFIX_COPY_LOCK"
+SWITCH = "CHONK_SAMPLE"
+FIRST = M["upstream_allowlist"][0]
+
+
+def block(path, text="after", added=True):
+    header = f"diff --git a/{path} b/{path}\n"
+    body = "".join(f"+{line}\n" for line in text.splitlines())
+    if added:
+        header += f"new file mode 100644\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{len(text.splitlines())} @@\n"
+    else:
+        header += f"--- a/{path}\n+++ b/{path}\n@@ -1 +1,{len(text.splitlines())} @@\n-before\n"
+    return header + body
+
+
+def entry(key, default="0"):
+    ref = M["veto_refs"].get(key, "NONE")
+    return f'CHONK_ENV_ENTRY("{key}", "bool", "{default}", "0..1", "test", "{ref}")'
+
+
+def baseline():
+    upstream = "".join(block(path, added=False) for path in M["upstream_allowlist"])
+    profile = 'chonk_setenv_if_unset("CHONK_SAMPLE", "1");'
+    return upstream + "".join(block(p, profile if p == delta.TURBO else "added") for p in M["baseline_added_paths"])
+
+
+def candidate():
+    names = set(M["dead_end_defaults_off"]) | M["veto_refs"].keys() | {SWITCH}
+    entries = [entry(name) for name in sorted(names)]
+    entries.extend(f'CHONK_DEAD_END_POLICY("{ref}", "{policy}", "off")'
+                   for policy, ref in M["registry_policies"].items())
+    entries.append('CHONK_TURBO_ENTRY("CHONK_SAMPLE", "1")')
+    return baseline() + block(delta.REGISTRY, "\n".join(entries)) + "".join(
+        block(path) for path in SLOT["added_engine_files"][1:])
+
+
+def invoke(*args):
+    return subprocess.run([sys.executable, delta.__file__, "--manifest", MANIFEST, *args],
+                          text=True, capture_output=True, cwd=ROOT)
+
+
+def run(tmp_path, patch=None, launcher='env = {"CHONK_SAMPLE": "1"}', workflow=None, error=None):
+    for name, text in (("before", baseline()), ("after", candidate() if patch is None else patch),
+                       ("launcher.py", launcher), ("workflow.yml", workflow or WORKFLOW.read_text())):
+        (tmp_path / name).write_text(text, encoding="ascii", newline="\n")
+    result = invoke("--patch", tmp_path / "after", "--base-patch", tmp_path / "before", "--slot", "05",
+                    "--workflow", tmp_path / "workflow.yml", "--launcher", tmp_path / "launcher.py")
+    assert result.returncode == int(error is not None), result.stderr
+    if error:
+        assert error in result.stderr, result.stderr
+    else:
+        assert "99 upstream, 186 added" in result.stdout
+
+
+def test_manifest_and_workflow():
+    assert M["schema_version"] == 1
+    assert M["base_commit"] == "5090ef2882aa8c665218b633b840ef48afd186c0"
+    assert M["baseline_tag"] == "staging-pr6-04c4aaa9"
+    assert M["upstream_allowlist"] == sorted(set(M["upstream_allowlist"]))
+    assert len(M["upstream_allowlist"]) == 99
+    assert len(set(M["baseline_added_paths"])) == M["baseline_added_count"] == 183
+    assert SLOT["slot"] == "05" and SLOT["running_added_count"] == 186
+    assert SLOT["max_upstream_files"] == SLOT["max_upstream_add"] == SLOT["max_upstream_del"] == 0
+    assert set(M["dead_end_policies"]) == {f"DE-{n:03}" for n in range(1, 23)}
+    assert len(set(M["required_ctests"])) == 41
+    assert len(set(M["build_targets"])) == 38
+    assert set(SLOT["new_ctests"]) <= set(M["required_ctests"]) & set(M["build_targets"])
+    workflow = WORKFLOW.read_text(encoding="ascii")
+    delta.workflow(workflow, M)
+    assert "python3 scripts/check_chonk_delta.py --manifest scripts/chonk_delta.json" in workflow
+
+
+def test_live_patch_matches_chonk_delta_manifest():
+    digest = hashlib.sha256(PATCH.read_bytes()).hexdigest()
+    previous = digest == M["baseline_patch_sha256"]
+    args = ["baseline"] if previous else ["05", "--launcher", ROOT / "chonk_launch.py"]
+    result = invoke("--patch", PATCH, "--workflow", WORKFLOW, "--slot", *args)
+    assert result.returncode == 0, result.stderr
+
+
+def test_slot_05_preserves_every_upstream_edit():
+    files = delta.parse_patch(PATCH.read_bytes().decode())
+    edits = {path: file.edits for path, file in files.items() if not file.added}
+    digest = hashlib.sha256(json.dumps(edits, sort_keys=True).encode()).hexdigest()
+    assert digest == M["baseline_upstream_sha256"]
+
+
+def test_clean_export(tmp_path):
+    run(tmp_path)
+
+
+def test_hundredth_upstream_path(tmp_path):
+    run(tmp_path, candidate() + block("src/rogue.cpp", added=False), error="upstream paths")
+
+
+def test_same_count_swap(tmp_path):
+    run(tmp_path, candidate().replace(FIRST, "src/rogue.cpp"), error="upstream paths")
+
+
+@pytest.mark.parametrize("part,diagnostic", [
+    ("|budget-fuzz", "required_ctests"), ("test-chonk-env-deadend-guard", "build_targets")
+])
+def test_workflow_drop(tmp_path, part, diagnostic):
+    run(tmp_path, workflow=WORKFLOW.read_text().replace(part, ""), error=diagnostic)
+
+
+@pytest.mark.parametrize("source", ['env["CHONK_RENAMED"] = "0"', 'getenv("LLAMA_NEMOCHONK_ROGUE")'])
+def test_unregistered_launcher_key(tmp_path, source):
+    run(tmp_path, launcher=source, error="unregistered launcher")
+
+
+@pytest.mark.parametrize("path,source", [
+    ("common/chonk-fit.h", 'getenv("LLAMA_NEMOCHONK_ROGUE")'),
+    ("ggml/src/ggml-alloc.c", 'getenv("CHONK_ROGUE")'),
+    ("common/chonk-fit.h", '"http://example.com"; getenv("CHONK_ROGUE")'),
+    ("common/chonk-fit.h", r'"quoted \" /*"; getenv("CHONK_ROGUE")'),
+    ("common/chonk-fit.h", 'R"doc(" // /*)doc"; getenv("CHONK_ROGUE")'),
+    ("common/chonk-fit.h", 'getenv(R"(CHONK_ROGUE)")'),
+    ("scripts/hidraft_replay.py", "getenv('CHONK_ROGUE')"),
+])
+def test_unregistered_engine_key(tmp_path, path, source):
+    added = path in M["baseline_added_paths"]
+    original = block(path, "added" if added else "after", added)
+    patch = tmp_path / "after"
+    patch.write_text(candidate().replace(original, block(path, source, added)), newline="\n")
+    result = invoke("--patch", patch, "--slot", "05")
+    assert result.returncode == 1 and f"unregistered engine keys in {path}" in result.stderr
+
+
+def test_engine_include():
+    files = delta.parse_patch(candidate())
+    files["src/chonk/options.inc"] = delta.File(True, 'getenv("CHONK_ROGUE")', [])
+    with pytest.raises(ValueError, match="unregistered engine keys in src/chonk/options.inc"):
+        delta.environment(files, M, None)
+
+
+@pytest.mark.parametrize("source", [
+    'env_flag("CHONK_SUFFIX_COPY_LOCK", true)',
+    'foo("CHONK_MM_SMALL_K", 1)',
+    'cfg::read("CHONK_MM_SMALL_K", "1", 0)',
+    'helper("CHONK_MM_SMALL_K", True)',
+    'const char * e = std::getenv("CHONK_SUFFIX_COPY_LOCK"); bool on = !e || e[0] != \'0\';',
+    'auto e = getenv("CHONK_MM_SMALL_K");\nreturn e == nullptr || enabled(e);',
+    'auto val = getenv("CHONK_MM_SMALL_K");\n\nreturn val == NULL || enabled(val);',
+    'auto val = getenv("CHONK_MM_SMALL_K");\nreturn !val || enabled(val);',
+    'auto val = getenv("CHONK_MM_SMALL_K");\nreturn val == nullptr ? true : enabled(val);',
+    'return getenv("CHONK_MM_SMALL_K") == NULL || enabled();',
+    'bool on = getenv("CHONK_MM_SMALL_K") == NULL || enabled();',
+    'auto v = getenv("CHONK_MM_SMALL_K"); if (!v || enabled(v)) { enable(); return; }',
+])
+def test_engine_default_on(tmp_path, source):
+    path = "common/chonk-fit.h"
+    run(tmp_path, candidate().replace(block(path, "added"), block(path, source)), error="engine default must be off")
+
+
+def test_engine_defaults_off(tmp_path):
+    path = "common/chonk-fit.h"
+    source = (
+        '/* getenv("CHONK_ROGUE")\n */ const char * url = "http://x"; // getenv("CHONK_ROGUE")\n'
+        'foo("CHONK_MM_SMALL_K", false);\n'
+        'foo("CHONK_SAMPLE", true);\n'
+        'auto val = getenv("CHONK_MM_SMALL_K");\n'
+        'if (!val || !*val) return false;\n'
+        'bool other = !value || enabled(value);\n'
+        'return val == nullptr ? false : enabled(val);'
+    )
+    run(tmp_path, candidate().replace(block(path, "added"), block(path, source)))
+
+
+def test_registry_default_on(tmp_path):
+    run(tmp_path, candidate().replace(entry(COPY), entry(COPY, "1")), error="registry default must be off")
+
+
+@pytest.mark.parametrize("source", [
+    'profile = {"CHONK_SUFFIX_COPY_LOCK": "1"}',
+    'env["CHONK_SUFFIX_COPY_LOCK"] = "1"',
+    'env.setdefault("CHONK_SUFFIX_COPY_LOCK", "1")',
+    'env.update(CHONK_SUFFIX_COPY_LOCK="1")',
+    'key = "CHONK_" + "SUFFIX_COPY_LOCK"\nenv[key] = "1"',
+    'profile = (("CHONK_SUFFIX_COPY_LOCK", "1"),)',
+    'enabled = env_flag("CHONK_SUFFIX_COPY_LOCK", True)',
+])
+def test_launcher_default_on(tmp_path, source):
+    run(tmp_path, launcher=source, error="launcher default must be off")
+
+
+def test_unapproved_prefix(tmp_path):
+    run(tmp_path, candidate().replace(SLOT["added_engine_files"][-1], "src/rogue.cpp"), error="unapproved new file")
+
+
+def test_upstream_line_budget(tmp_path):
+    bad = candidate().replace(block(FIRST, added=False), block(FIRST, "after\nextra", False))
+    run(tmp_path, bad, error="+1/-0")
+
+
+@pytest.mark.parametrize("change,error", [
+    (lambda s: s + block(FIRST, added=False), "duplicate path"),
+    (lambda s: s.replace(" b/" + FIRST, " b/swap.cpp", 1), "renamed"),
+    (lambda s: s + "GIT binary patch\n", "binary"),
+    (lambda s: s.replace(entry(COPY), entry(SWITCH)), "duplicate registry"),
+    (lambda s: s.replace(entry(COPY), 'CHONK_ENV_ENTRY("X")'), "malformed registry"),
+    (lambda s: s.replace(entry(COPY), entry("CHONK_RENAMED")), "registry references"),
+    (lambda s: s.replace('CHONK_TURBO_ENTRY("CHONK_SAMPLE", "1")', 'CHONK_TURBO_ENTRY("CHONK_SAMPLE", "0")'),
+     "Turbo profile"),
+    (lambda s: s.replace("+added\n", '+parse_flag("CHONK_SUFFIX_COPY_LOCK", true)\n'), "engine default"),
+    (lambda s: s.replace("+added\n", '+getenv("CHONK_RENAMED")\n'), "unregistered engine"),
+    (lambda s: s.replace("strict_exclusive", "other_policy"), "policy inventory"),
+    (lambda s: s.replace(entry(SWITCH), 'CHONK_TURBO_ENTRY("CHONK_SAMPLE", "1")'), "duplicate registry"),
+    (lambda s: s.replace(entry(SWITCH), 'CHONK_TURBO_ENTRY("CHONK_SAMPLE")'), "malformed registry"),
+    (lambda s: s.replace(block(SLOT["added_engine_files"][-1]), ""), "added count"),
+])
+def test_bad_export(tmp_path, change, error):
+    run(tmp_path, change(candidate()), error=error)
+
+
+@pytest.mark.parametrize("source,needle", [
+    ("def radix_eligible(n): return n <= 65536", "65537"),
+    ("def apply_free_floor(n): return max(0, n - 8 * GiB)", "4 * GiB"),
+])
+def test_boundary_mutants(tmp_path, source, needle):
+    base, head = tmp_path / "base", tmp_path / "head"
+    base.mkdir()
+    head.mkdir()
+    text = "GiB = 1 << 30\n" + source + "\n"
+    if "radix" in source:
+        text += "assert [radix_eligible(n) for n in (65535, 65536, 65537)] == [True, True, False]\n"
+    else:
+        text += "assert [apply_free_floor((8 << 30) + n) for n in (-1, 0, 1)] == [0, 0, 1]\n"
+    path = head / "guard.py"
+    path.write_text(text, encoding="ascii")
+    items = list(mutants.collect(base, head, "python", []))
+    chosen = [m for m in items if m.line == 2 and needle in m.after]
+    assert len(chosen) == 1 and chosen[0].critical
+    cmd = f'"{sys.executable}" guard.py'
+    assert mutants.execute(head, None, cmd, None) is False
+    report = mutants.score(chosen, lambda m: mutants.execute(head, m, cmd, None), 40)
+    assert report["passed"] and report["critical_valid"] == report["critical_killed"] == 1
+    assert path.read_text() == text
+
+
+def test_seed_and_thresholds():
+    lines = "return a < b;\nreturn bitmap_cols <= 65536;\n"
+    items = list(mutants.candidates("a.cpp", lines, {1, 2}))
+    ordered = mutants.sample(items, 0x20261225)
+    assert ordered == mutants.sample(items, 0x20261225)
+    assert ordered[0].critical and not ordered[-1].critical
+    normal = ordered[-1]
+    assert mutants.score([normal] * 17, lambda m: True, 40)["passed"]
+    for n in (16, 17):
+        outcomes = iter([True] * n + [False] * (20 - n))
+        assert mutants.score([normal] * 20, lambda m: next(outcomes), 40)["passed"] == (n == 17)
+    assert not mutants.score(ordered, lambda m: None, 40)["passed"]
+    assert not mutants.score(ordered + [normal] * 30, lambda m: not m.critical, 40)["passed"]
+    assert mutants.self_test()["passed"]
+
+
+def test_materialized_engine_pair(tmp_path):
+    base, head = tmp_path / "a", tmp_path / "b"
+    for root, source in ((base, baseline()), (head, candidate())):
+        for name, file in delta.parse_patch(source).items():
+            path = root / name
+            path.parent.mkdir(exist_ok=True, parents=True)
+            path.write_text(file.text + "\n", newline="\n")
+    args = ["--base", base, "--head", head, "--slot", "05"]
+    result = invoke(*args)
+    assert result.returncode == 0, result.stderr
+    (head / FIRST).write_text("after\nextra\n", newline="\n")
+    result = invoke(*args)
+    assert result.returncode == 1 and "+1/-0" in result.stderr
+
+
+def test_mutant_cli_only_changed_lines(tmp_path):
+    base, head = tmp_path / "a", tmp_path / "b"
+    for folder, op in ((base, "<"), (head, "<=")):
+        folder.mkdir()
+        (folder / "guard.py").write_text(f"def radix_eligible(n): return n {op} 65536\n")
+        (folder / "verify.py").write_text(
+            "from guard import radix_eligible\nassert radix_eligible(65536) and not radix_eligible(65537)\n"
+        )
+    cmd = [sys.executable, mutants.__file__, "--base", base, "--head", head, "--seed", "0x20261225",
+           "--max-valid", "40", "--lang", "python"]
+    dry = json.loads(subprocess.check_output([*cmd, "--dry-run"]))
+    assert len(dry) == 2 and all(m["path"] == "guard.py" and m["critical"] for m in dry)
+    report = json.loads(subprocess.check_output([*cmd, "--test-cmd", f'"{sys.executable}" verify.py']))
+    assert report["critical_valid"] == report["critical_killed"] == 2
+    assert not (head / "__pycache__").exists()
+
+
+@pytest.mark.parametrize("path,needle", [
+    ("ggml/src/ggml-cuda/chonk/chonk-prefill.cuh", "bitmap_cols = 65537"),
+    ("src/chonk/aeons-budget.h", "kWindowsFreeRamFloor = 4 * GiB"),
+])
+@pytest.mark.parametrize("stdout,stderr,killed", [
+    ("", "guard.cpp:1: error: static assertion failed: boundary", True),
+    ("guard.cpp(1): error C2338: boundary", "", True),
+    ("", "guard.cpp:1: error: expected ';'", False),
+    ("", "guard.cpp:1: fatal error: guard.h: No such file or directory", False),
+])
+def test_real_cpp_guard_expressions(tmp_path, monkeypatch, path, needle, stdout, stderr, killed):
+    files = delta.parse_patch(PATCH.read_bytes().decode())
+    source = files[path].text
+    target = tmp_path / path
+    target.parent.mkdir(parents=True)
+    target.write_text(source, encoding="utf-8")
+    items = mutants.candidates(path, source, range(1, len(source.splitlines()) + 1))
+    item, = [m for m in items if m.critical and needle in m.after]
+
+    def build(cmd, *, cwd, **kwargs):
+        assert cmd == "build" and needle in (cwd / path).read_text(encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 1, stdout, stderr)
+
+    monkeypatch.setattr(mutants, "run_command", build)
+    report = mutants.score([item], lambda m: mutants.execute(tmp_path, m, "test", "build"), 1)
+    assert report["valid"] == report["killed"] == int(killed)
+    assert report["invalid"] == int(not killed) and report["passed"] is killed
+    assert target.read_text(encoding="utf-8") == source
+
+
+@pytest.mark.parametrize("code", [0, 1, 2, 3, 134, -6, None])
+def test_mutant_test_outcome(tmp_path, monkeypatch, code):
+    source = "bitmap_cols = 65536"
+    (tmp_path / "guard.py").write_text(source)
+    item, = mutants.candidates("guard.py", source, {1})
+
+    def test(cmd, *, timeout, **kwargs):
+        assert timeout == 0.25
+        if code is None:
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        return subprocess.CompletedProcess(cmd, code)
+
+    monkeypatch.setattr(mutants, "run_command", test)
+    report = mutants.score([item], lambda m: mutants.execute(tmp_path, m, "test", None, timeout_s=0.25), 1)
+    assert report["valid"] == 1 and report["invalid"] == 0
+    assert report["killed"] == int(code != 0) and report["survived"] == int(code == 0)
+    assert report["passed"] == (code != 0)
+
+
+@pytest.mark.parametrize("build", [True, False])
+def test_mutant_shell_timeout(tmp_path, build):
+    source = "bitmap_cols = 65536\nimport time\ntime.sleep(2)\n"
+    (tmp_path / "guard.py").write_text(source)
+    item, = mutants.candidates("guard.py", source, {1})
+    cmd = f'"{sys.executable}" guard.py'
+    assert mutants.execute(tmp_path, item, cmd, cmd if build else None, timeout_s=0.2) is True
+
+
+def test_real_host_copy_plan():
+    files = delta.parse_patch(PATCH.read_bytes().decode())
+    assert "limit = cap_sz / devs;" in files["src/chonk/host-copy-plan.h"].text

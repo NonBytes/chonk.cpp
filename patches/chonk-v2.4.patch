@@ -41086,6 +41086,429 @@ index 0000000000000000000000000000000000000000..810bb43eab3ac0f17bdce01cba5300d1
 +int32_t chonk_relu2_scan(const float *, int32_t, uint16_t *) { std::abort(); }
 +void chonk_relu2_dn_chunk(const uint8_t *, int32_t, int32_t, int32_t, const float *, const uint16_t *, int32_t, float *) { std::abort(); }
 +#endif
+diff --git a/src/chonk/chonk-env-registry.inc b/src/chonk/chonk-env-registry.inc
+new file mode 100644
+index 0000000000000000000000000000000000000000..42cb3fab4e9296976b0d22f1bc293388965cf962
+--- /dev/null
++++ b/src/chonk/chonk-env-registry.inc
+@@ -0,0 +1,417 @@
++#ifndef CHONK_ENV_ENTRY
++#define CHONK_ENV_ENTRY(name, type, defval, bounds, owner, dead_end_ref)
++#define CHONK_ENV_ENTRY_DEFINED_LOCALLY 1
++#endif
++#ifndef CHONK_TURBO_ENTRY
++#define CHONK_TURBO_ENTRY(name, value)
++#define CHONK_TURBO_ENTRY_DEFINED_LOCALLY 1
++#endif
++#ifndef CHONK_DEAD_END_POLICY
++#define CHONK_DEAD_END_POLICY(ref, policy_id, forbidden_default_rule)
++#define CHONK_DEAD_END_POLICY_DEFINED_LOCALLY 1
++#endif
++
++CHONK_ENV_ENTRY("CHONK_A03_AVX512_COLD", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_A05_LOOKAHEAD", "int", "0", "0..16", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_ADAPTIVE_MTP_DP", "bool", "0", "0..1", "speculative", "DE-020")
++CHONK_ENV_ENTRY("CHONK_ADAPTIVE_MTP_DP_MIN", "int", "1", "0..1", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_ADAPTIVE_SUFFIX_MAX", "int", "31", "4..32", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_ADAPTIVE_SUFFIX_MIN_MATCH", "int", "6", "3..32", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_ADAPTIVE_SUFFIX_W", "bool", "0", "0..1", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_APRO_BASE_GGUF", "path", "", "free", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_APRO_HALF_LIFE", "float", "128.0", "1.0..1e6", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_APRO_HOT_FRAC", "float", "0.25", "0.0..1.0", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_APRO_MAX_UPGRADE", "int", "32", "0..1000000", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_APRO_MIN_HOT", "int", "0", "0..1000000", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_APRO_MOE", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_APRO_THETA_DECODE", "float", "0.010", "0.0..1.0", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_APRO_THETA_PREFILL", "float", "0.015", "0.0..1.0", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_APRO_WARM_FRAC", "float", "0.50", "0.0..1.0", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_BATCH_SPEC_EXSPEC", "bool", "0", "0..1", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_BEVY", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_BEVY_KILL_MIN_READY", "float", "0.10", "0.0..1.0", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_BEVY_KILL_WINDOW", "int", "64", "1..256", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_BEVY_LOOKAHEAD", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_BEVY_MAX_ROWS", "int", "32", "2..64", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_BEVY_MIN_ROWS", "int", "2", "2..64", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_BEVY_WAVES", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_COLD_POLICY", "string", "", "enum:balanced,turbo,ludicrous", "cuda", "NONE")
++CHONK_ENV_ENTRY("CHONK_COLD_TAIL_MAX_M", "int", "32", ">=0", "cuda", "NONE")
++CHONK_ENV_ENTRY("CHONK_COLD_TAIL_MIN_K", "int", "6", "1..255", "cuda", "NONE")
++CHONK_ENV_ENTRY("CHONK_COLD_TAIL_PREFILL", "bool", "0", "0..1", "cuda", "NONE")
++CHONK_ENV_ENTRY("CHONK_COLD_TAIL_THRESH", "float", "0.0", "0.0..1.0", "cuda", "NONE")
++CHONK_ENV_ENTRY("CHONK_COLD_VERIFY_SLOPE", "float", "0.0", ">=0.0", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_COPRUNE", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_COPRUNE_BUDGET", "int", "0", ">=0", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_COPRUNE_B_MISS", "int", "0", ">=0", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_COPRUNE_COST_HOST", "float", "0.15", "0.0..1.0", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_COPRUNE_EXPERT_BYTES", "int", "0", ">=0", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_COPRUNE_KMIN", "int", "2", "2..64", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_COPRUNE_K_MIN", "int", "2", "2..64", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_COPRUNE_LAMBDA", "float", "0.20", ">=0.0", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_COPRUNE_MIN_LAYER", "int", "2", ">=0", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_COPRUNE_PSR_COOP", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_COPRUNE_TAIL_PROTECT", "int", "2", ">=0", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_CPU_SPARSE_DOWN", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_CPU_SPARSE_DOWN_MB", "int", "2048", "1..1048576", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_DECODE_DIRECT_TOPK_FA", "bool", "0", "0..1", "cuda", "NONE")
++CHONK_ENV_ENTRY("CHONK_DFLASH2_BELLMAN", "bool", "0", "0..1", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_DFLASH2_CHAIN2", "bool", "0", "0..1", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_DFLASH2_CHAIN2_THRESH", "float", "0.45", "0.0..1.0", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_DFLASH2_FUSE_CONV", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_DFLASH2_HYBRID", "bool", "0", "0..1", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_DFLASH2_HYBRID_BASE_MS", "float", "4.6", ">=0.0", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_DFLASH2_HYBRID_SLOPE_MS", "float", "0.45", ">=0.0", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_DFLASH2_SELECTOR_PREFIX", "int", "0", "0..1024", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_DFLASH2_SKIP_ANCHOR_HEAD", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_DFLY21_ADAPTIVE", "bool", "0", "0..1", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_DFLY21_ALPHA_MISS", "float", "0.45", "0.0..100.0", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_DFLY21_BETA", "float", "0.72", "0.01..4.0", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_DFLY21_CONF_THRESH", "float", "0.0", "0.0..1.0", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_DFLY21_CUM_CONF_MIN", "float", "0.0", "0.0..1.0", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_DFLY21_EWMA_ADAPT", "bool", "0", "0..1", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_DFLY21_EWMA_ALPHA", "float", "0.35", "0.01..1.0", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_DFLY21_EWMA_DISCRETE", "bool", "1", "0..1", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_DFLY21_EWMA_HYSTERESIS", "int", "2", "1..64", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_DFLY21_EWMA_MAX_DRAFT", "int", "7", "1..64", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_DFLY21_EWMA_MIN_DRAFT", "int", "1", "1..64", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_DFLY21_K_MIN", "int", "1", "0..64", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_DFLY2_CONF_THRESH", "float", "0.0", "0.0..1.0", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_DRAFT_COST_ROW", "float", "0.12", "0.0..4.0", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_DRAFT_COST_STEP", "float", "0.04", "0.0..4.0", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_DSA_RADIX_TOPK", "bool", "1", "0..1", "cuda", "NONE")
++CHONK_ENV_ENTRY("CHONK_DSA_RADIX_TOPK_2PASS", "bool", "0", "0..1", "cuda", "NONE")
++CHONK_ENV_ENTRY("CHONK_DUALBANK_ENABLE", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_DUALBANK_STREAM", "bool", "0", "0..1", "turbo", "NONE")
++CHONK_ENV_ENTRY("CHONK_DUAL_PIPE_BURST_MIN", "int", "0", "0..64", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_DUAL_PIPE_CPU_FRAC", "string", "", "enum:auto,0.0..1.0", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_DUAL_PIPE_MIN_CPU", "int", "2", "0..64", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_DUAL_PIPE_WIDE_TOKENS", "int", "0", "0..127", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_ESE_GROUPED_MMVQ", "bool", "0", "0..1", "cuda", "DE-021")
++CHONK_ENV_ENTRY("CHONK_EXSPEC_FIXED_K", "int", "-1", "-1..3", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_FAST_ALLOW_UNVERIFIED_ROUTER", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_FAST_PSR", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_FAST_PSR_CALIB", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_FAST_PSR_EXPERT_BYTES", "int", "0", ">=0", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_FAST_PSR_MAX_REPLACE", "int", "2", "0..8", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_FAST_PSR_MIN_LAYER", "int", "2", ">=0", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_FAST_PSR_PROTECT_TOP", "int", "2", "2..64", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_FAST_PSR_TAU", "float", "0.45", "0.0..1.0", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_FATE_PREFETCH", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_FATE_TOPK", "int", "4", "1..10", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_FUSED_WIDE_STEP", "bool", "0", "0..1", "turbo", "NONE")
++CHONK_ENV_ENTRY("CHONK_GDP3_FUSE_CONV_COPY", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_GDP3_FUSE_NORM", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_GDP3_MMA", "bool", "0", "0..1", "cuda", "NONE")
++CHONK_ENV_ENTRY("CHONK_GDP3_MMA_MODE", "string", "exact", "enum:exact,tf32,bf16", "cuda", "NONE")
++CHONK_ENV_ENTRY("CHONK_GDP3_STREAM_OVERLAP", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_GDP3_V2", "bool", "0", "0..1", "cuda", "NONE")
++CHONK_ENV_ENTRY("CHONK_GDP3_V3", "bool", "0", "0..1", "cuda", "NONE")
++CHONK_ENV_ENTRY("CHONK_GDP3_V4", "bool", "0", "0..1", "cuda", "NONE")
++CHONK_ENV_ENTRY("CHONK_GDP_CONV_FUSE_V2", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_GDP_LAYER_TIMING", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_GDP_OVERLAP_V2", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_GLM_LOOP_EXIT", "bool", "0", "0..1", "engine", "DE-005")
++CHONK_ENV_ENTRY("CHONK_GLM_LOOP_EXIT_BETA_THRESH", "float", "0.08", "0.0..1.0", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_GLM_LOOP_EXIT_KLD_WINDOW", "int", "8", "1..64", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_GLM_LOOP_EXIT_LAYERS", "int", "0", ">=0", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_GLM_LOOP_EXIT_MAX_KLD", "float", "0.05", "0.0..0.05", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_GLM_LOOP_EXIT_MAX_SINGLE_KLD", "float", "0.15", "0.0..0.15", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_GLM_LOOP_EXIT_MODE", "string", "moe_only", "enum:off,moe_only,full_cycle", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_GLM_LOOP_EXIT_PREFILL", "bool", "0", "0..1", "engine", "DE-005")
++CHONK_ENV_ENTRY("CHONK_GLM_LOOP_EXIT_SHADOW_INTERVAL", "int", "64", "1..4096", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_GPU_SPARSE_DOWN", "bool", "0", "0..1", "cuda", "NONE")
++CHONK_ENV_ENTRY("CHONK_HETERO_MOE", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_HETERO_M_STAR", "int", "2", "1..8", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_HOPT_BELADY", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_HOPT_HORIZON", "int", "8", "1..254", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_HOPT_K_DRAFT", "int", "6", "1..16", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_HOPT_K_VERIFY_COLD", "int", "2", "1..4", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_HOPT_K_VERIFY_MIN", "int", "1", "1..2", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_HOPT_SPLIT_DEPTH", "bool", "0", "0..1", "speculative", "DE-020")
++CHONK_ENV_ENTRY("CHONK_HOST_TIER_MIB", "string", "0", "enum:auto,>=0", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_HOST_TIER_PINNED", "bool", "1", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_HOST_TIER_POLICY", "string", "s3fifo", "enum:s3fifo,class_lru,lru", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_HOST_TIER_STATIC_PIN", "int", "-1", "-1..1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_HY4_FUSED_OPS", "bool", "0", "0..1", "cuda", "NONE")
++CHONK_ENV_ENTRY("CHONK_HY4_SHORT_INDEXER_SKIP", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_HYBRID_CPU_CAP", "int", "8", "0..64", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_HYBRID_MIN_GPU_MULT", "int", "3", "1..64", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_HYBRID_MIN_TOKENS", "int", "2", "1..64", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_HYBRID_MULT_SPLIT", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_INDEXER_TC", "bool", "0", "0..1", "cuda", "NONE")
++CHONK_ENV_ENTRY("CHONK_LM_HEAD_2BIT_MARGIN", "string", "", "enum:,sigma", "cuda", "NONE")
++CHONK_ENV_ENTRY("CHONK_LM_HEAD_2BIT_SCREEN", "bool", "0", "0..1", "cuda", "NONE")
++CHONK_ENV_ENTRY("CHONK_LM_HEAD_2BIT_SIGMA", "float", "6.0", ">0.0", "cuda", "NONE")
++CHONK_ENV_ENTRY("CHONK_LM_HEAD_2BIT_STATS", "bool", "0", "0..1", "cuda", "NONE")
++CHONK_ENV_ENTRY("CHONK_LOOP_CARRY_MIB", "string", "0", "enum:auto,>=0", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_LOOP_CARRY_PINNED", "bool", "1", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_LOOP_SLOT_WEIGHT", "float", "1.0", "1.0..4.0", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_LOOP_VRAM_PROTECT", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_MMQ_FEW_AUTO", "bool", "0", "0..1", "turbo", "NONE")
++CHONK_ENV_ENTRY("CHONK_MMQ_FEW_IQ", "bool", "0", "0..1", "turbo", "NONE")
++CHONK_ENV_ENTRY("CHONK_MMQ_FEW_MMID_MIN", "int", "-1", "-1..64", "turbo", "NONE")
++CHONK_ENV_ENTRY("CHONK_MM_SMALL_K", "bool", "0", "0..1", "cuda", "DE-018")
++CHONK_ENV_ENTRY("CHONK_MODELS_DIR", "path", "", "free", "launcher", "NONE")
++CHONK_ENV_ENTRY("CHONK_MOE_CORE_SET", "path", "", "free", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_MTP_ADAPTIVE_N", "int", "0", "0..5", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_MTP_PROXY_HEAD", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_MTP_P_MIN", "float", "0.55", "0.0..1.0", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_MULTI_SHAPE_GF_CACHE", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_MULTI_SLOT_SWEEP", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_NATIVE_DIR", "path", "", "free", "launcher", "NONE")
++CHONK_ENV_ENTRY("CHONK_NOVA_ALL", "bool", "0", "0..1", "turbo", "NONE")
++CHONK_ENV_ENTRY("CHONK_NOVA_FUSE_GDN", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_NOVA_FUSE_GDN_LIGHT", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_NOVA_FUSE_QWEN4_ELEM", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_NOVA_IQ3_SMALL_K", "bool", "0", "0..1", "cuda", "NONE")
++CHONK_ENV_ENTRY("CHONK_NOVA_MIXED_SHEXP", "bool", "0", "0..1", "cuda", "NONE")
++CHONK_ENV_ENTRY("CHONK_NOVA_MOE_COMPACT", "bool", "0", "0..1", "cuda", "NONE")
++CHONK_ENV_ENTRY("CHONK_NOVA_MOE_HALFWARP", "bool", "0", "0..1", "cuda", "NONE")
++CHONK_ENV_ENTRY("CHONK_NOVA_MOE_PERSISTENT_K2048", "bool", "0", "0..1", "cuda", "NONE")
++CHONK_ENV_ENTRY("CHONK_NOVA_MOE_REUSE", "bool", "0", "0..1", "cuda", "NONE")
++CHONK_ENV_ENTRY("CHONK_NOVA_MOE_REUSE_K2048", "bool", "0", "0..1", "cuda", "NONE")
++CHONK_ENV_ENTRY("CHONK_NOVA_MOE_REUSE_K2048_SHEXP", "bool", "1", "0..1", "cuda", "NONE")
++CHONK_ENV_ENTRY("CHONK_NOVA_MOE_REUSE_K512", "bool", "0", "0..1", "cuda", "NONE")
++CHONK_ENV_ENTRY("CHONK_NOVA_Q8_1_CACHE", "bool", "0", "0..1", "cuda", "NONE")
++CHONK_ENV_ENTRY("CHONK_NOVA_QSA_TOPK_FAST", "bool", "0", "0..1", "cuda", "NONE")
++CHONK_ENV_ENTRY("CHONK_NOVA_STATS", "bool", "0", "0..1", "cuda", "NONE")
++CHONK_ENV_ENTRY("CHONK_NOVA_TOPK_SMALLK", "bool", "0", "0..1", "cuda", "NONE")
++CHONK_ENV_ENTRY("CHONK_NVME_DIRECT_DECODE", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_NVME_IOCP", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_NVME_IORING", "bool", "0", "0..1", "engine", "DE-017")
++CHONK_ENV_ENTRY("CHONK_NVME_QD", "int", "32", "1..64", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_NVME_SHADOW_PREFETCH", "string", "0", "enum:0,shadow,1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_NVME_SHADOW_QD", "int", "4", "1..16", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_NVME_SHADOW_TOPK", "int", "2", "1..6", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_NVME_SLOT_MIB", "int", "4", "1..16", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_NVME_THREADS", "int", "8", "1..32", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_OSTINATO", "bool", "0", "0..1", "engine", "DE-001")
++CHONK_ENV_ENTRY("CHONK_OSTINATO_DYN_FLOOR", "int", "-1", "-1..1000000", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_OSTINATO_HYSTERESIS", "float", "1.75", "1.0..100.0", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_OSTINATO_MAX_PER_LAYER", "int", "0", "0..1000000", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_OSTINATO_MAX_SWAPS", "int", "64", "0..1000000", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_OSTINATO_MIN_PER_LAYER", "int", "0", "0..1000000", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_OSTINATO_MIN_PROMOTE_CRF", "float", "3.0", "0.0..1000.0", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_OSTINATO_PIN_FRAC", "float", "0.65", "0.0..0.85", "engine", "DE-001")
++CHONK_ENV_ENTRY("CHONK_OSTINATO_PRIOR_CRF_SCALE", "float", "64.0", "0.0..1e4", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_OSTINATO_PRIOR_HALF_LIFE", "float", "512.0", "0.0..1e6", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_OSTINATO_REBALANCE_TOKENS", "int", "64", "0..1000000", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_OSTINATO_TRACE", "path", "", "free", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_PARTIAL_MTP_HOT", "int", "0", ">=0", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_PHASE_PURE_WAVES", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_PIN_BUDGET_GIB", "float", "0.0", ">0.0", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_PP_DIRECT_TOPK_FA", "bool", "0", "0..1", "cuda", "NONE")
++CHONK_ENV_ENTRY("CHONK_PP_LAYER_MAJOR", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_PP_SINGLE_SWEEP", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_PP_SINGLE_SWEEP_GROUPED", "bool", "1", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_PP_SINGLE_SWEEP_MTP", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_PP_SPARSE_FA_ALL_TILES", "bool", "0", "0..1", "cuda", "NONE")
++CHONK_ENV_ENTRY("CHONK_PP_SPARSE_FA_GQA16", "bool", "0", "0..1", "cuda", "NONE")
++CHONK_ENV_ENTRY("CHONK_PP_SPARSE_FA_NCOLS1", "int", "1", "enum:1,4,8", "cuda", "NONE")
++CHONK_ENV_ENTRY("CHONK_PP_SUPERBATCH_MAX", "int", "8192", ">=0", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_PREFILL_Q8_INT8_TC", "bool", "0", "0..1", "cuda", "NONE")
++CHONK_ENV_ENTRY("CHONK_PREFILL_Q8_MXFP8_TC", "bool", "0", "0..1", "cuda", "NONE")
++CHONK_ENV_ENTRY("CHONK_QSA_COMPACT", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_QSA_TRACE_OUT", "path", "", "free", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_QWEN4_HOST_PLE", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_REAP_THINK_TOKEN_ID", "int", "-1", ">=-1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_REAP_TRACE_PATH", "path", "", "free", "engine", "DE-016")
++CHONK_ENV_ENTRY("CHONK_RELU2_HIST", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_RELU2_HIST_OUT", "path", "", "free", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_RIVET_ACCEPT_WINDOW", "int", "32", "1..128", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_RIVET_AUTO_PAUSE", "bool", "1", "0..1", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_RIVET_K_DRAFT", "int", "3", "1..8", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_RIVET_MIN_ACCEPT", "float", "0.25", "0.0..1.0", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_RIVET_MIN_KEPT_MASS", "float", "0.25", "0.0..1.0", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_RIVET_MIN_K_RATIO", "float", "0.50", "0.0..1.0", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_RIVET_SELFSPEC", "bool", "0", "0..1", "speculative", "DE-013")
++CHONK_ENV_ENTRY("CHONK_ROUTE_TRACE", "path", "", "free", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_ROUTE_TRACE_MAX_TOKENS", "int", "256", ">=1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_SCAN_BATCH_LRU", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_SHORTCUT_OVERLAP", "bool", "0", "0..1", "cuda", "NONE")
++CHONK_ENV_ENTRY("CHONK_SKIP_EXP_PREFETCH", "bool", "1", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_SM120A_MXFP4_TC", "bool", "0", "0..1", "cuda", "NONE")
++CHONK_ENV_ENTRY("CHONK_SM120A_MXFP4_TC_DOWN_STAGES", "int", "3", "enum:2,3", "cuda", "NONE")
++CHONK_ENV_ENTRY("CHONK_SM120A_MXFP4_TC_FP4", "bool", "0", "0..1", "cuda", "NONE")
++CHONK_ENV_ENTRY("CHONK_SM120A_MXFP4_TC_MIN_M", "int", "32", "8..32768", "cuda", "NONE")
++CHONK_ENV_ENTRY("CHONK_SM120A_MXFP4_TC_UP_STAGES", "int", "3", "enum:2,3", "cuda", "NONE")
++CHONK_ENV_ENTRY("CHONK_SM120_MXFP4_W4A4", "bool", "0", "0..1", "cuda", "NONE")
++CHONK_ENV_ENTRY("CHONK_SM120_MXFP4_W4A4_PREFILL_MIN", "int", "0", ">=0", "cuda", "NONE")
++CHONK_ENV_ENTRY("CHONK_SPEC_FOOTPRINT", "bool", "0", "0..1", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_SPEC_FOOTPRINT_BETA", "float", "2.20", "0.0..64.0", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_SPEC_FOOTPRINT_BETA_NVME", "float", "6.00", "0.0..128.0", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_SPEC_FP_BETA_H2D_BPT", "float", "0.0", "0.0..128.0", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_SPEC_FP_BETA_NVME_BPT", "float", "0.0", "0.0..128.0", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_SPEC_FP_H2D_BPT_MIB", "float", "32.0", "0.0..16384.0", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_SPEC_FP_NVME_BPT_MIB", "float", "8.0", "0.0..4096.0", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_SPEC_RELEASE_THRESH", "float", "0.25", "0.0..1.0", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_SPEC_SHAPE_STABLE", "bool", "0", "0..1", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_SPEC_SPIKE_THRESH", "float", "0.35", "0.0001..1.0", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_STARTUP_SEED", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_STARTUP_SEED_FILE", "path", "", "free", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_STARTUP_SEED_FRAC", "float", "0.85", "0.0..1.0", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_STARTUP_SEED_MODE", "string", "auto", "enum:auto,bias,stride,trace", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_SUFFIX_ADAPTIVE_W", "bool", "0", "0..1", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_SUFFIX_COPY_LOCK", "bool", "0", "0..1", "speculative", "DE-022")
++CHONK_ENV_ENTRY("CHONK_SUFFIX_EDIT_SESSION", "bool", "0", "0..1", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_SUFFIX_EXTEND_MTP", "int", "0", "0..23", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_SUFFIX_HYBRID", "bool", "0", "0..1", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_SUFFIX_MAX_DRAFT", "int", "16", "1..31", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_SUFFIX_MAX_LEN", "int", "16", "2..32", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_SUFFIX_MIN_LEN", "int", "4", "2..16", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_SUFFIX_PATTERNS", "bool", "0", "0..1", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_SUFFIX_WINDOW", "int", "8192", "64..65536", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_SWEEP_64K", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_SWEEP_FULL_TAIL", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_SWEEP_FUSE_HC", "bool", "1", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_SWEEP_OP_BREAKDOWN", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_SWEEP_SHARED_OVERLAP", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_SWEEP_UNIFIED", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_TURBO", "bool", "0", "0..1", "turbo", "NONE")
++CHONK_ENV_ENTRY("CHONK_V21_COLD_ADAPT", "bool", "0", "0..1", "speculative", "NONE")
++CHONK_ENV_ENTRY("CHONK_ZERO_I2F_MXFP4", "bool", "0", "0..1", "cuda", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_BATCHED_PREFILL", "bool", "0", "0..1", "turbo", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_BITPLANE_LMHEAD", "bool", "0", "0..1", "cuda", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_COLD_FMT", "string", "none", "enum:none,off,0,r7p32,r6p16,r5p16,2bp64", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_COLD_PRUNE_HMAX", "float", "0.0", "0.0..1.0", "cuda", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_COLD_PRUNE_KMIN", "int", "0", "0..10", "cuda", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_COLD_PRUNE_TAU", "float", "0.0", "0.0..0.05", "cuda", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_COLD_PRUNE_TRACE", "bool", "0", "0..1", "cuda", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_CPU_COLD_ALLOW_APPROX", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_CPU_COLD_DIRECT", "bool", "1", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_CPU_COLD_MAX_CRF", "float", "1.25", ">0.0", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_CPU_COLD_MAX_PER_LAYER", "int", "4", "0..64", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_CPU_COLD_MAX_ROWS", "int", "1", ">=1", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_CPU_COLD_MISS", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_CPU_COLD_PIN", "bool", "1", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_CPU_COLD_PROMOTE", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_CPU_COLD_PROMOTE_CRF", "float", "1.0", ">0.0", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_CPU_COLD_Q8_1", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_CPU_COLD_SPIN_US", "int", "2000", "0..50000", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_CPU_COLD_THREADS", "int", "0", "0..128", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_CPU_COLD_TIMEOUT_MS", "int", "1500", "100..1800", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_CPU_COLD_TRANSPORT", "string", "doorbell", "enum:doorbell,host_func", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_CRANS32", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_CRANS32_MIB", "int", "1024", ">=0", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_EXPERT_SET", "path", "", "free", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_FIDDLER_AUTO_CROSSOVER", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_FIDDLER_EXPOSED_PCT", "int", "90", "0..100", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_FIDDLER_L3_PCT", "int", "0", "0..100", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_FIDDLER_MEM_GBPS", "float", "60.0", ">0.0", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_FIDDLER_PCIE_GBPS", "float", "25.0", ">0.0", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_FIDDLER_ROW_GBPS", "float", "0.0", ">0.0", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_FILL_DMA", "bool", "0", "0..1", "cuda", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_FILL_OPT", "bool", "0", "0..1", "cuda", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_FILL_PRIO", "bool", "0", "0..1", "cuda", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_FILL_STORE_CS", "bool", "0", "0..1", "cuda", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_GDP_PROLOGUE", "bool", "0", "0..1", "cuda", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_GRAPH_CACHE", "bool", "0", "0..1", "cuda", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_HOST_HUGEPAGE", "bool", "0", "0..1", "cuda", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_HOT_EXPERTS_PATH", "path", "", "free", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_IQ_DIRECT", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_IQ_MMVQ", "bool", "0", "0..1", "cuda", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_MEGAFUSE", "bool", "0", "0..1", "turbo", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_MMQ_FEW_SRC1_CACHE", "bool", "0", "0..1", "cuda", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_MOE_PREFETCH", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_MULTI_SLOT", "bool", "1", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_PROFILE", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_PROFILE_FILLS", "bool", "1", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_PROFILE_PATH", "path", "", "free", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_Q8_MMQ_FEW_MIN_W", "int", "5", ">=1", "cuda", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_ROLLBACK_STRIDE", "int", "0", ">=0", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_ROUTE_BIAS", "float", "0.0", ">=0.0", "cuda", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_RS_SEQ_MAX", "int", "-1", ">=-1", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_SOFT_TOPK_MIN_K", "int", "6", "1..64", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_SOFT_TOPK_TAU", "float", "0.0", "0.0..0.5", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_SPMOE_PREFETCH", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_TREE_MARGIN", "float", "0.0", ">=0.0", "speculative", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_TREE_MTP", "bool", "0", "0..1", "speculative", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_W31_TOP1", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_WIDE_MXFP4", "bool", "0", "0..1", "cuda", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_WIDE_MXFP4_FUSE_ACT", "bool", "1", "0..1", "cuda", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_WIDE_MXFP4_MIN_W", "int", "8", ">=1", "cuda", "NONE")
++CHONK_ENV_ENTRY("LLAMA_CHONK_WIDE_MXFP4_REUSE_IDS", "bool", "1", "0..1", "cuda", "NONE")
++CHONK_ENV_ENTRY("LLAMA_MOE_AMAX_SKIP", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_MOE_CACHE_BIAS_ENTROPY_MIN", "float", "0.0", "0.0..1.0", "cuda", "NONE")
++CHONK_ENV_ENTRY("LLAMA_MOE_CACHE_BIAS_EWMA_ALPHA", "float", "0.0", "0.0..1.0", "cuda", "NONE")
++CHONK_ENV_ENTRY("LLAMA_MOE_CACHE_BIAS_EWMA_BUDGET", "float", "0.0", "0.0..1.0", "cuda", "NONE")
++CHONK_ENV_ENTRY("LLAMA_MOE_CACHE_BIAS_LAYERS", "string", "2-", "free", "cuda", "NONE")
++CHONK_ENV_ENTRY("LLAMA_MOE_CACHE_BIAS_MAX_SWAPS", "int", "1", "0..8", "cuda", "NONE")
++CHONK_ENV_ENTRY("LLAMA_MOE_CACHE_BIAS_PROTECT_TOP", "int", "0", "0..64", "cuda", "NONE")
++CHONK_ENV_ENTRY("LLAMA_MOE_CACHE_BIAS_SHADOW_EVERY", "int", "256", "1..256", "cuda", "NONE")
++CHONK_ENV_ENTRY("LLAMA_MOE_CACHE_BORROW", "bool", "1", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_MOE_CACHE_BORROW_MARGIN_DIV", "int", "4", "2..16", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_MOE_CACHE_DIRECT_IO", "int", "-1", "-1..1", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_MOE_CACHE_EVICT_POLICY", "string", "class_lru", "enum:class_lru,class_lru_mult,wtinylfu,s3fifo", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_MOE_CACHE_FILL_CTAS", "int", "2", "2..64", "cuda", "NONE")
++CHONK_ENV_ENTRY("LLAMA_MOE_CACHE_FIT_RESERVE_MIB", "int", "64", "0..256", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_MOE_CACHE_IN_GRAPH", "bool", "1", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_MOE_CACHE_MAX_IN_GRAPH", "int", "32", "1..64", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_MOE_CACHE_MULT_CAP", "int", "0", "0..16", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_MOE_CACHE_SPLIT_JOIN", "bool", "1", "0..1", "cuda", "NONE")
++CHONK_ENV_ENTRY("LLAMA_MOE_CACHE_STATS", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_MOE_CACHE_TRACE", "path", "", "free", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_MOE_CACHE_WARMUP", "bool", "1", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_MOE_CACHE_WILLNEED", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_MOE_CACHE_XLP_MIN_PREC", "float", "0.60", "0.0..1.0", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_MOE_CACHE_XLP_PAIRS", "int", "0", "0..64", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_MOE_PIN_EXPERTS", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_MOE_PIN_LAYERS", "int", "0", ">=0", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_MOE_PIN_ORDER", "string", "front", "enum:front,back", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_MOE_PIN_RESERVE_MIB", "int", "0", ">=0", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_MOE_PIN_WINDOWS", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_MOE_PREFILL_LOOKAHEAD_K", "int", "0", ">=0", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_MOE_PREFILL_MIN_HEAD_MIB", "float", "1024.0", "0.0..1048576.0", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_MOE_PREFILL_SINGLE_BANK", "bool", "1", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_MOE_PREFILL_SINGLE_BANK_MIN_HEAD_MIB", "float", "0.0", "0.0..1048576.0", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_MOE_PREFILL_STAGE_HOT_K", "float", "0.0", "0.0..1048576.0", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_MOE_PREFILL_STAGE_HOT_MIN_P", "float", "0.5", "0.0..1.0", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_MOE_PREFILL_STAGE_HOT_UP_ONLY", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_MOE_PREFILL_STAGE_OVERLAP", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_MOE_PREFILL_STREAM", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_MOE_PREFILL_STREAM_LOOKAHEAD", "bool", "1", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_MOE_PREFILL_STREAM_MIN_TOKENS", "int", "128", ">=0", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_MOE_PREFILL_STREAM_SELECTIVE", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_MOE_PREFILL_TRACE", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_MOE_RANDOM_ROUTING", "bool", "0", "0..1", "engine", "NONE")
++CHONK_ENV_ENTRY("LLAMA_NEMOCHONK_GDP3", "string", "0", "enum:0,compact,native", "turbo", "NONE")
++CHONK_ENV_ENTRY("LLAMA_NEMOCHONK_MOE_PREFETCH", "bool", "0", "0..1", "engine", "NONE")
++
++CHONK_TURBO_ENTRY("LLAMA_NEMOCHONK_GDP3", "compact")
++CHONK_TURBO_ENTRY("CHONK_NOVA_ALL", "1")
++CHONK_TURBO_ENTRY("CHONK_MMQ_FEW_AUTO", "1")
++CHONK_TURBO_ENTRY("CHONK_MMQ_FEW_MMID_MIN", "1")
++CHONK_TURBO_ENTRY("CHONK_MMQ_FEW_IQ", "1")
++CHONK_TURBO_ENTRY("CHONK_DUALBANK_STREAM", "1")
++CHONK_TURBO_ENTRY("CHONK_FUSED_WIDE_STEP", "1")
++CHONK_TURBO_ENTRY("LLAMA_CHONK_BATCHED_PREFILL", "1")
++CHONK_TURBO_ENTRY("LLAMA_CHONK_MEGAFUSE", "1")
++
++CHONK_DEAD_END_POLICY("DE-001", "ostinato_pin_frac_gte_0_65", "CHONK_OSTINATO must default 0 and pin_frac>=0.65 must never activate by default")
++CHONK_DEAD_END_POLICY("DE-002", "strict_exclusive", "strict exclusive VRAM-RAM tiering is vetoed and absent")
++CHONK_DEAD_END_POLICY("DE-003", "hawkeye_evict", "Hawkeye OPTgen eviction is vetoed and absent")
++CHONK_DEAD_END_POLICY("DE-005", "glm_cycle2_ffn_skip", "CHONK_GLM_LOOP_EXIT and CHONK_GLM_LOOP_EXIT_PREFILL must default 0")
++CHONK_DEAD_END_POLICY("DE-009", "external_sm100_verifier", "external SM100 draft verifier split is vetoed and absent")
++CHONK_DEAD_END_POLICY("DE-013", "ccamoe_vram_lt_12_5_pct", "CHONK_RIVET_SELFSPEC must default 0 and min residency must stay >= 0.125")
++CHONK_DEAD_END_POLICY("DE-015", "svd_expert_merge", "SVD expert merging is vetoed and absent")
++CHONK_DEAD_END_POLICY("DE-016", "reap_gt_50_pct_or_lt_2bpw", "REAP pruning >50 pct or <2 bpw is vetoed and CHONK_REAP_TRACE_PATH defaults empty")
++CHONK_DEAD_END_POLICY("DE-017", "win11_ioring_default", "CHONK_NVME_IORING must default 0")
++CHONK_DEAD_END_POLICY("DE-018", "mm_small_k_default", "CHONK_MM_SMALL_K must default 0")
++CHONK_DEAD_END_POLICY("DE-020", "wide_pcie4_draft_default", "CHONK_HOPT_SPLIT_DEPTH must default 0 and wide PCIe4 drafts must not default ON")
++CHONK_DEAD_END_POLICY("DE-021", "ese_grouped_mmvq_512e_default", "CHONK_ESE_GROUPED_MMVQ must default 0")
++CHONK_DEAD_END_POLICY("DE-022", "suffix_copy_lock_default", "CHONK_SUFFIX_COPY_LOCK must default 0")
++CHONK_DEAD_END_POLICY("DE-020", "adaptive_mtp_dp_default", "CHONK_ADAPTIVE_MTP_DP must default 0")
++
++#ifdef CHONK_ENV_ENTRY_DEFINED_LOCALLY
++#undef CHONK_ENV_ENTRY
++#undef CHONK_ENV_ENTRY_DEFINED_LOCALLY
++#endif
++#ifdef CHONK_TURBO_ENTRY_DEFINED_LOCALLY
++#undef CHONK_TURBO_ENTRY
++#undef CHONK_TURBO_ENTRY_DEFINED_LOCALLY
++#endif
++#ifdef CHONK_DEAD_END_POLICY_DEFINED_LOCALLY
++#undef CHONK_DEAD_END_POLICY
++#undef CHONK_DEAD_END_POLICY_DEFINED_LOCALLY
++#endif
 diff --git a/src/chonk/chonk-ext.h b/src/chonk/chonk-ext.h
 new file mode 100644
 index 0000000000000000000000000000000000000000..509c3efe790a0706e09e7e50a4c0f2824911678e
@@ -82792,10 +83215,10 @@ index 0000000000000000000000000000000000000000..a4c9ebfea198e44c6b7357b1387a79e4
 +endif()
 diff --git a/tests/chonk/CMakeLists.txt b/tests/chonk/CMakeLists.txt
 new file mode 100644
-index 0000000000000000000000000000000000000000..5d7d3ebbb7aff783055a53c3d330806c5fe60929
+index 0000000000000000000000000000000000000000..c9314912eb6515f507bad478a861c72dcfb6586d
 --- /dev/null
 +++ b/tests/chonk/CMakeLists.txt
-@@ -0,0 +1,377 @@
+@@ -0,0 +1,389 @@
 +# All chonk tests. tests/CMakeLists.txt only has the add_subdirectory line, so a lane of v3.0 adds its tests in a new
 +# file here, 2a.cmake to 2e.cmake and 3a.cmake, and changes nothing else.
 +# The functions llama_build, llama_test and llama_build_and_test come from ../CMakeLists.txt.
@@ -83151,7 +83574,7 @@ index 0000000000000000000000000000000000000000..5d7d3ebbb7aff783055a53c3d330806c
 +set_tests_properties(test-chonk-dflash2-nemo PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1")
 +
 +llama_build_and_test(test-chonk-issue7-fixes.cpp LABEL main)
-+target_include_directories(test-chonk-issue7-fixes PRIVATE ${PROJECT_SOURCE_DIR}/src)
++target_include_directories(test-chonk-issue7-fixes PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/src)
 +set_tests_properties(test-chonk-issue7-fixes PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1;CHONK_HY4_SHORT_INDEXER_SKIP=1")
 +
 +# Wave A3 Part 1: APRO-MoE (arXiv:2612.16084) two-signal routing policy & mixed-precision tiering (CPU only)
@@ -83173,6 +83596,18 @@ index 0000000000000000000000000000000000000000..5d7d3ebbb7aff783055a53c3d330806c
 +llama_build_and_test(test-chonk-rivet-selfspec.cpp LABEL main)
 +target_include_directories(test-chonk-rivet-selfspec PRIVATE ${PROJECT_SOURCE_DIR}/src)
 +set_tests_properties(test-chonk-rivet-selfspec PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1")
++
++llama_build_and_test(test-chonk-env-deadend-guard.cpp LABEL main LINK ggml)
++target_include_directories(test-chonk-env-deadend-guard PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/common ${PROJECT_SOURCE_DIR}/ggml/include ${PROJECT_SOURCE_DIR}/ggml/src)
++set_tests_properties(test-chonk-env-deadend-guard PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1")
++
++set(BUDGET_FUZZ_EXTRA_SOURCES)
++if (WIN32 AND BUILD_SHARED_LIBS)
++    set(BUDGET_FUZZ_EXTRA_SOURCES ${PROJECT_SOURCE_DIR}/src/chonk/host-tier.cpp)
++endif()
++llama_build_and_test(test-chonk-budget-fuzz.cpp ${BUDGET_FUZZ_EXTRA_SOURCES} LABEL main LINK llama ggml)
++target_include_directories(test-chonk-budget-fuzz PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/src)
++set_tests_properties(test-chonk-budget-fuzz PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1")
 diff --git a/tests/chonk/chat-parity.h b/tests/chonk/chat-parity.h
 new file mode 100644
 index 0000000000000000000000000000000000000000..25ea84262bde8bbb32f233a494ad98fc413ca270
@@ -86976,6 +87411,442 @@ index 0000000000000000000000000000000000000000..1c9a5e0763c32f1a11374edc8bd3365d
 +    test_audit_edge_cases();
 +
 +    std::printf("ALL BEVY WAVE TESTS PASSED (%d checks)\n", g_checks);
++    return 0;
++}
+diff --git a/tests/chonk/test-chonk-budget-fuzz.cpp b/tests/chonk/test-chonk-budget-fuzz.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..5dea7937e4e144e2ef69f19b1f0084ffd62c3a34
+--- /dev/null
++++ b/tests/chonk/test-chonk-budget-fuzz.cpp
+@@ -0,0 +1,430 @@
++#include "chonk/aeons-budget.h"
++#include "chonk/host-copy-plan.h"
++#include "chonk/host-tier.h"
++#include "chonk/visit-schedule.h"
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <random>
++#include <vector>
++
++#undef NDEBUG
++#include <cassert>
++
++namespace {
++
++using chonk::AeonsBudget;
++using chonk::HostCopyConfig;
++using chonk::HostCopyLayer;
++using chonk::HostCopyPlan;
++using chonk::HostTier;
++using chonk::HostTierOptions;
++using chonk::HostTierPolicy;
++using chonk::VisitSchedule;
++
++constexpr size_t kKiB = 1024ULL;
++constexpr size_t kMiB = 1024ULL * 1024ULL;
++constexpr size_t kGiB = AeonsBudget::GiB;
++constexpr size_t kChunk512MiB = HostTierOptions::kDefaultChunkBytes;
++constexpr size_t kWinFloor = AeonsBudget::kWindowsFreeRamFloor;
++constexpr size_t kPosixFloor = 4ULL * kGiB;
++
++static_assert(kChunk512MiB == 512ULL * kMiB, "HostTier chunk boundary must be 512 MiB");
++static_assert(kWinFloor == 8ULL * kGiB, "Windows free-RAM floor must be 8 GiB");
++
++VisitSchedule make_linear_schedule(int32_t n_phys) {
++    VisitSchedule s;
++    s.n_phys = n_phys;
++    s.loop_start = 0;
++    s.loop_end = 0;
++    s.loop_cycles = 1;
++    for (int32_t p = 0; p < n_phys; ++p) {
++        s.steps.push_back({ p, p, 0, -1, true });
++    }
++    return s;
++}
++
++const ggml_tensor * fake_weight(size_t tag) {
++    static const ggml_tensor weights[8] = {};
++    return &weights[tag % 8];
++}
++
++void fill_pattern(uint8_t * dst, size_t n, uint32_t seed) {
++    for (size_t i = 0; i < n; ++i) {
++        dst[i] = static_cast<uint8_t>((seed * 131u + static_cast<uint32_t>(i) * 29u + 0x5Au) & 0xFFu);
++    }
++}
++
++bool verify_pattern(const uint8_t * ptr, size_t n, uint32_t seed) {
++    for (size_t i = 0; i < n; ++i) {
++        const uint8_t expected = static_cast<uint8_t>((seed * 131u + static_cast<uint32_t>(i) * 29u + 0x5Au) & 0xFFu);
++        if (ptr[i] != expected) {
++            return false;
++        }
++    }
++    return true;
++}
++
++void test_host_copy_override_division_fixtures() {
++    constexpr size_t devs_list[] = { 1, 2, 4, 8 };
++
++    for (size_t g : devs_list) {
++        HostCopyConfig cfg = HostCopyConfig::parse_strings(
++                "32", "0", "front", "1", nullptr, "36", false, true);
++        assert(cfg.pin_budget_set);
++        assert(cfg.pin_budget_gib == 36.0);
++
++        const size_t expected_limit = (36ULL * kGiB) / g;
++
++        AeonsBudget b_high = chonk::host_budget(cfg, size_t(48) * kGiB, size_t(64) * kGiB, 0, g, kWinFloor);
++        assert(b_high.host_pin_limit_bytes == expected_limit);
++        assert(b_high.host_margin_bytes == kWinFloor);
++        assert(b_high.host_remain() == (std::min<size_t>)(expected_limit, size_t(40) * kGiB));
++
++        AeonsBudget b_tight = chonk::host_budget(cfg, size_t(24) * kGiB, size_t(64) * kGiB, 0, g, kWinFloor);
++        assert(b_tight.host_pin_limit_bytes == expected_limit);
++        assert(b_tight.host_remain() == (std::min<size_t>)(expected_limit, size_t(16) * kGiB));
++        if (g >= 2) {
++            assert(b_tight.host_remain() <= 16ULL * kGiB);
++        }
++
++        AeonsBudget b_at_floor = chonk::host_budget(cfg, kWinFloor, 64ULL * kGiB, 0, g, kWinFloor);
++        assert(b_at_floor.host_remain() == 0);
++
++        AeonsBudget b_below_floor = chonk::host_budget(cfg, kWinFloor - 1ULL, 64ULL * kGiB, 0, g, kWinFloor);
++        assert(b_below_floor.host_remain() == 0);
++
++        HostCopyConfig cfg_def = HostCopyConfig::parse_strings(
++                "32", "0", "front", "1", nullptr, nullptr, false, true);
++        AeonsBudget b_def = chonk::host_budget(cfg_def, 48ULL * kGiB, 64ULL * kGiB, 0, g, kWinFloor);
++        assert(b_def.host_pin_limit_bytes == (24ULL * kGiB) / g);
++        assert(b_def.host_remain() == (24ULL * kGiB) / g);
++
++        HostCopyConfig cfg_huge = HostCopyConfig::parse_strings(
++                "32", "0", "front", "1", nullptr, "128", false, true);
++        AeonsBudget b_huge = chonk::host_budget(cfg_huge, size_t(60) * kGiB, size_t(64) * kGiB, 0, g, kWinFloor);
++        assert(b_huge.host_pin_limit_bytes == (size_t(64) * kGiB) / g);
++        assert(b_huge.host_remain() == (std::min<size_t>)((size_t(64) * kGiB) / g, size_t(52) * kGiB));
++
++        std::vector<HostCopyLayer> layers;
++        for (int32_t il = 0; il < 16; ++il) {
++            layers.push_back({ il, 2ULL * kGiB, 1.0 });
++        }
++        const HostCopyPlan plan = chonk::plan_host_copy(
++                cfg, layers, 24ULL * kGiB, 0, 64ULL * kGiB, g, 0, 0);
++        assert(plan.active);
++        assert(plan.total_bytes <= plan.budget_bytes);
++        assert(plan.budget_bytes <= expected_limit);
++        if (g >= 2) {
++            assert(plan.budget_bytes <= 18ULL * kGiB);
++        }
++    }
++}
++
++void test_spill_boundary_no_dead_zone() {
++    constexpr size_t avail_samples[] = {
++        8ULL * kGiB,
++        16ULL * kGiB,
++        24ULL * kGiB,
++        34ULL * kGiB,
++        64ULL * kGiB,
++        128ULL * kGiB,
++    };
++
++    for (size_t avail : avail_samples) {
++        const size_t exact_1_2x = static_cast<size_t>(std::floor(1.2 * static_cast<double>(avail)));
++        const size_t below = exact_1_2x > 0 ? exact_1_2x - 1ULL : 0ULL;
++        const size_t above = exact_1_2x + 1ULL;
++
++        assert(!AeonsBudget::will_spill_nvme(below, avail, -1));
++        assert(!AeonsBudget::will_spill_nvme(exact_1_2x, avail, -1));
++        assert(AeonsBudget::will_spill_nvme(above, avail, -1));
++
++        assert(!AeonsBudget::will_spill_nvme(above, avail, 0));
++        assert(AeonsBudget::will_spill_nvme(1ULL, avail, 1));
++        assert(!AeonsBudget::will_spill_nvme(0ULL, avail, 1));
++
++        assert(AeonsBudget::effective_host_tier_mib(0, false, 0, below, avail, -1) == 0);
++        assert(AeonsBudget::effective_host_tier_mib(0, false, 0, exact_1_2x, avail, -1) == 0);
++        assert(AeonsBudget::effective_host_tier_mib(0, false, 0, above, avail, -1) == -1);
++        assert(AeonsBudget::effective_host_tier_mib(0, false, 0, above, avail, 0) == 0);
++    }
++}
++
++void test_host_tier_live_floor_chunk_and_roundtrip() {
++    constexpr size_t kAlign = 4096ULL;
++    constexpr size_t kPayload = 3000ULL;
++    constexpr size_t kStride = 12288ULL;
++    constexpr size_t kChunk = 4ULL * kStride;
++    constexpr size_t kFloor = 64ULL * kKiB;
++
++    const VisitSchedule sched = make_linear_schedule(2);
++    const ggml_tensor * w0 = fake_weight(1);
++    const ggml_tensor * w1 = fake_weight(2);
++
++    std::vector<HostTier::RowDesc> rows;
++    HostTier::RowDesc r0;
++    r0.phys_layer = 0;
++    r0.unpinned_expert_bytes = kPayload;
++    r0.max_tensor_stride = kPayload;
++    r0.n_unpinned_tensors = 1;
++    r0.tensor_strides = { kPayload };
++    r0.weights = { w0 };
++    rows.push_back(r0);
++
++    HostTier::RowDesc r1;
++    r1.phys_layer = 1;
++    r1.unpinned_expert_bytes = kPayload;
++    r1.max_tensor_stride = kPayload;
++    r1.n_unpinned_tensors = 1;
++    r1.tensor_strides = { kPayload };
++    r1.weights = { w1 };
++    rows.push_back(r1);
++
++    const std::array<size_t, 9> avail_probes = {
++        kFloor - 1ULL,
++        kFloor,
++        kFloor + kStride - 1ULL,
++        kFloor + kStride,
++        kFloor + kChunk - 1ULL,
++        kFloor + kChunk,
++        kFloor + kChunk + 1ULL,
++        kFloor + kChunk + kStride,
++        kFloor + 3ULL * kChunk,
++    };
++
++    for (size_t mock_avail : avail_probes) {
++        HostTierOptions opts;
++        opts.policy = HostTierPolicy::S3Fifo;
++        opts.chunk_bytes = kChunk;
++        opts.os_margin_bytes = kFloor;
++        opts.slot_align = kAlign;
++        opts.free_ram_fn = [mock_avail]() -> size_t { return mock_avail; };
++
++        HostTier ht(sched, rows, 2, 16ULL * kStride, nullptr, opts);
++        const auto st = ht.stats();
++        assert(ht.slot_alignment() == kAlign);
++        assert(st.slot_align == kAlign);
++
++        const size_t headroom = AeonsBudget::subtract(mock_avail, kFloor);
++        if (headroom < kStride) {
++            assert(!ht.active());
++            assert(st.used_bytes == 0);
++            assert(st.n_slots == 0);
++        } else {
++            assert(ht.active());
++            assert(st.used_bytes <= headroom);
++            assert(st.used_bytes <= 16ULL * kStride);
++            assert(st.used_bytes == st.n_slots * kStride);
++            const size_t expected_max_slots = (std::min)(size_t(16), headroom / kStride);
++            assert(st.n_slots <= expected_max_slots);
++            if (headroom < kChunk) {
++                assert(st.n_chunks == 1);
++                assert(st.used_bytes < kChunk);
++            }
++        }
++    }
++
++    size_t live_avail = kFloor + 2ULL * kChunk;
++    size_t call_idx = 0;
++    HostTierOptions shock_opts;
++    shock_opts.policy = HostTierPolicy::S3Fifo;
++    shock_opts.chunk_bytes = kChunk;
++    shock_opts.os_margin_bytes = kFloor;
++    shock_opts.slot_align = kAlign;
++    shock_opts.free_ram_fn = [&]() -> size_t {
++        ++call_idx;
++        if (call_idx >= 2) {
++            return kFloor;
++        }
++        return live_avail;
++    };
++
++    HostTier ht_shock(sched, rows, 2, 16ULL * kStride, nullptr, shock_opts);
++    assert(ht_shock.active());
++    assert(ht_shock.stats().n_chunks == 1);
++    assert(ht_shock.stats().n_slots == 4);
++    assert(ht_shock.stats().used_bytes == kChunk);
++
++    std::mt19937_64 rng(0x20261225ULL);
++    for (int32_t step = 0; step < 64; ++step) {
++        ht_shock.advance_epoch();
++        const ggml_tensor * w = (step & 1) == 0 ? w0 : w1;
++        const int32_t pil = (step & 1) == 0 ? 0 : 1;
++        const int32_t expert = step % 12;
++        const uint32_t seed = static_cast<uint32_t>(rng() & 0xFFFFFFFFu);
++
++        uint8_t * dst = nullptr;
++        const int32_t handle = ht_shock.stage(w, expert, kPayload, dst, pil);
++        assert(handle >= 0 && dst != nullptr);
++        assert((reinterpret_cast<uintptr_t>(dst) & (kAlign - 1ULL)) == 0ULL);
++        fill_pattern(dst, kPayload, seed);
++        ht_shock.complete(handle, true);
++
++        size_t out_sz = 0;
++        const uint8_t * ptr = ht_shock.lookup(w, expert, 0, &out_sz);
++        assert(ptr != nullptr);
++        assert(out_sz == kPayload);
++        assert((reinterpret_cast<uintptr_t>(ptr) & (kAlign - 1ULL)) == 0ULL);
++        assert(verify_pattern(ptr, kPayload, seed));
++    }
++
++    assert(ht_shock.stats().evictions > 0);
++    assert(ht_shock.stats().inserts == 64);
++    assert(ht_shock.stats().hits == 64);
++}
++
++void test_budget_fuzz_10000_sequences() {
++    std::mt19937_64 rng(0x20261225ULL);
++    constexpr std::array<size_t, 5> kRamSizes = {
++        16ULL * kGiB, 32ULL * kGiB, 64ULL * kGiB, 128ULL * kGiB, 256ULL * kGiB
++    };
++    constexpr std::array<size_t, 4> kDevCounts = { 1, 2, 4, 8 };
++    constexpr std::array<size_t, 4> kStrides = {
++        4ULL * kKiB, 64ULL * kKiB, 1ULL * kMiB, 4ULL * kMiB
++    };
++
++    for (size_t seq = 0; seq < 10000; ++seq) {
++        const size_t ram_total = kRamSizes[rng() % kRamSizes.size()];
++        const size_t n_dev = kDevCounts[rng() % kDevCounts.size()];
++        const bool is_windows = (rng() & 1ULL) != 0ULL;
++        const size_t free_floor = is_windows ? kWinFloor : kPosixFloor;
++        const bool use_override = (rng() % 3ULL) == 0ULL;
++
++        HostCopyConfig cfg;
++        cfg.is_windows = is_windows;
++        cfg.windows_opt_in = true;
++        cfg.cap_set = true;
++        cfg.pin_layers = 64;
++        if (use_override) {
++            cfg.pin_budget_set = true;
++            const size_t override_gib = 8ULL + (rng() % 80ULL);
++            cfg.pin_budget_gib = static_cast<double>(override_gib);
++        }
++
++        size_t host_copy_committed = 0;
++        size_t expert_store_pinned = 0;
++        size_t loop_carry_committed = 0;
++        size_t deferred_reg = 0;
++        size_t raw_free_ram = free_floor + (rng() % (ram_total - free_floor + 1ULL));
++
++        const size_t n_events = 6 + (rng() % 5ULL);
++        for (size_t ev = 0; ev < n_events; ++ev) {
++            const uint64_t kind = rng() % 6ULL;
++            if (kind == 0) {
++                const uint64_t mode = rng() % 3ULL;
++                raw_free_ram = mode == 0 ? free_floor - 1ULL
++                             : mode == 1 ? free_floor
++                                         : free_floor + 1ULL;
++            } else if (kind == 1) {
++                const size_t shock = rng() % (ram_total / 2ULL + 1ULL);
++                raw_free_ram = AeonsBudget::subtract(raw_free_ram, shock);
++            } else if (kind == 2) {
++                const size_t reclaim = rng() % (ram_total / 2ULL + 1ULL);
++                raw_free_ram = (std::min<size_t>)(ram_total, raw_free_ram + reclaim);
++            } else if (kind == 3) {
++                const size_t batch = (1ULL + (rng() % 2048ULL)) * kMiB;
++                const size_t drop = rng() % (batch + 1ULL);
++                const size_t after = AeonsBudget::subtract(raw_free_ram, drop);
++                const size_t batch_def = AeonsBudget::deferred_registration(raw_free_ram, after, batch);
++                assert(batch_def <= batch);
++                const size_t total_reg = expert_store_pinned + batch;
++                const size_t next_def = AeonsBudget::accumulate_deferred(deferred_reg, batch_def, total_reg);
++                assert(next_def >= deferred_reg || deferred_reg > total_reg);
++                assert(next_def <= total_reg);
++                deferred_reg = next_def;
++                raw_free_ram = after;
++            } else if (kind == 4) {
++                const uint64_t off = rng() % 3ULL;
++                const size_t near_chunk = off == 0 ? kChunk512MiB - 1ULL
++                                        : off == 1 ? kChunk512MiB
++                                                   : kChunk512MiB + 1ULL;
++                raw_free_ram = (std::min<size_t>)(ram_total, free_floor + near_chunk);
++            } else {
++                const size_t effective_avail_for_spill = is_windows
++                    ? AeonsBudget::subtract(raw_free_ram, deferred_reg)
++                    : raw_free_ram;
++                if (effective_avail_for_spill > 0) {
++                    const size_t bound = static_cast<size_t>(
++                            std::floor(1.2 * static_cast<double>(effective_avail_for_spill)));
++                    const size_t m_lo = bound > 0 ? bound - 1ULL : 0ULL;
++                    const size_t m_hi = bound + 1ULL;
++                    assert(!AeonsBudget::will_spill_nvme(m_lo, effective_avail_for_spill, -1));
++                    assert(!AeonsBudget::will_spill_nvme(bound, effective_avail_for_spill, -1));
++                    assert(AeonsBudget::will_spill_nvme(m_hi, effective_avail_for_spill, -1));
++                    assert(!AeonsBudget::will_spill_nvme(m_hi, effective_avail_for_spill, 0));
++                    assert(AeonsBudget::will_spill_nvme(m_hi, effective_avail_for_spill, 1));
++                    const int32_t ht_lo = AeonsBudget::effective_host_tier_mib(
++                            0, false, 0, bound, effective_avail_for_spill, -1);
++                    const int32_t ht_hi = AeonsBudget::effective_host_tier_mib(
++                            0, false, 0, m_hi, effective_avail_for_spill, -1);
++                    assert(ht_lo == 0 && ht_hi == -1);
++                }
++            }
++
++            const size_t effective_avail = is_windows
++                ? AeonsBudget::subtract(raw_free_ram, deferred_reg)
++                : raw_free_ram;
++
++            AeonsBudget b = chonk::host_budget(
++                    cfg, effective_avail, ram_total, expert_store_pinned, n_dev, free_floor);
++            b.host_copy_bytes = host_copy_committed;
++            b.loop_carry_bytes = loop_carry_committed;
++
++            const size_t remain = b.host_remain();
++            const size_t floor_headroom = AeonsBudget::subtract(effective_avail, free_floor);
++            const size_t cap_headroom = AeonsBudget::subtract(b.host_pin_limit_bytes, b.host_committed());
++            assert(remain == AeonsBudget::apply_free_floor(cap_headroom, effective_avail, free_floor));
++            assert(remain <= floor_headroom);
++            assert(remain <= cap_headroom);
++
++            if (effective_avail <= free_floor) {
++                assert(remain == 0);
++                assert(b.carry_reservation(-1) == 0);
++                assert(b.carry_reservation(1024) == 0);
++                bool skip_static = true;
++                assert(b.host_tier_reservation(-1, 2ULL * ram_total, false, -1, false, skip_static) == 0);
++                assert(b.host_tier_reservation(512, 2ULL * ram_total, false, -1, false, skip_static) == 0);
++            }
++
++            const size_t stride = kStrides[rng() % kStrides.size()];
++            const size_t chunk_cap = (std::min)(kChunk512MiB, remain);
++            const size_t slots_admitted = chunk_cap / stride;
++            const size_t admit_bytes = slots_admitted * stride;
++
++            assert(admit_bytes <= kChunk512MiB);
++            assert(admit_bytes <= remain);
++            assert(admit_bytes <= floor_headroom);
++            if (effective_avail <= free_floor || remain < stride) {
++                assert(admit_bytes == 0);
++            }
++
++            if (admit_bytes > 0) {
++                const uint64_t bucket = rng() % 3ULL;
++                if (bucket == 0) {
++                    host_copy_committed += admit_bytes;
++                } else if (bucket == 1) {
++                    expert_store_pinned += admit_bytes;
++                } else {
++                    loop_carry_committed += admit_bytes;
++                }
++                raw_free_ram = AeonsBudget::subtract(raw_free_ram, admit_bytes);
++                assert(effective_avail - admit_bytes >= free_floor);
++            }
++        }
++    }
++}
++
++}
++
++int main() {
++    test_host_copy_override_division_fixtures();
++    test_spill_boundary_no_dead_zone();
++    test_host_tier_live_floor_chunk_and_roundtrip();
++    test_budget_fuzz_10000_sequences();
 +    return 0;
 +}
 diff --git a/tests/chonk/test-chonk-coprune.cpp b/tests/chonk/test-chonk-coprune.cpp
@@ -96033,6 +96904,502 @@ index 0000000000000000000000000000000000000000..7712eee6ef3f04094c71f27a2a040dee
 +    std::printf("test-chonk-draft-policy-fp: %d checks, %d failed\n", n_checks, n_failed);
 +    return n_failed != 0 ? 1 : 0;
 +}
+diff --git a/tests/chonk/test-chonk-env-deadend-guard.cpp b/tests/chonk/test-chonk-env-deadend-guard.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..90ab38ab629eed7dc76b444ae46d68988554d6a2
+--- /dev/null
++++ b/tests/chonk/test-chonk-env-deadend-guard.cpp
+@@ -0,0 +1,490 @@
++#include "chonk/aeons-budget.h"
++#include "chonk/apro-moe.h"
++#include "chonk/bevy-wave.h"
++#include "chonk/coprune-policy.h"
++#include "chonk/dfly21-adaptive.h"
++#include "chonk/hopt-belady.h"
++#include "chonk/host-copy-plan.h"
++#include "chonk/host-tier.h"
++#include "chonk/hybrid-mult-split.h"
++#include "chonk/loop-early-exit.h"
++#include "chonk/ostinato.h"
++#include "chonk/psr-policy.h"
++#include "chonk/rivet-selfspec.h"
++#include "chonk/startup-seed.h"
++#include "chonk/suffix-anchor.h"
++#include "chonk-draft-policy.h"
++#include "ggml-chonk-turbo.h"
++#include "ggml-cuda/chonk/chonk-prefill.cuh"
++#include "ggml-cuda/chonk/ese-grouped-mmvq.cuh"
++
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <unordered_map>
++#include <unordered_set>
++#include <vector>
++
++#undef NDEBUG
++#include <cassert>
++
++static_assert(chonk::AeonsBudget::kWindowsFreeRamFloor == 8ULL * 1024ULL * 1024ULL * 1024ULL,
++        "AeonsBudget::kWindowsFreeRamFloor must stay 8 GiB");
++static_assert(chonk::HostTierOptions::kDefaultChunkBytes == 512ULL * 1024ULL * 1024ULL,
++        "HostTierOptions default chunk_bytes must stay 512 MiB");
++static_assert(chonk_dsa::bitmap_cols == 65536,
++        "chonk_dsa::bitmap_cols must stay 65536");
++
++namespace {
++
++struct EnvRegistryEntry {
++    const char * name;
++    const char * type;
++    const char * defval;
++    const char * bounds;
++    const char * owner;
++    const char * dead_end_ref;
++};
++
++struct TurboRegistryEntry {
++    const char * name;
++    const char * value;
++};
++
++struct DeadEndPolicyEntry {
++    const char * ref;
++    const char * policy_id;
++    const char * rule;
++};
++
++static constexpr EnvRegistryEntry kEnvRegistry[] = {
++#define CHONK_ENV_ENTRY(name, type, defval, bounds, owner, dead_end_ref) \
++    { name, type, defval, bounds, owner, dead_end_ref },
++#include "chonk/chonk-env-registry.inc"
++#undef CHONK_ENV_ENTRY
++};
++
++static constexpr TurboRegistryEntry kTurboRegistry[] = {
++#define CHONK_TURBO_ENTRY(name, value) \
++    { name, value },
++#include "chonk/chonk-env-registry.inc"
++#undef CHONK_TURBO_ENTRY
++};
++
++static constexpr DeadEndPolicyEntry kDeadEndPolicies[] = {
++#define CHONK_DEAD_END_POLICY(ref, policy_id, rule) \
++    { ref, policy_id, rule },
++#include "chonk/chonk-env-registry.inc"
++#undef CHONK_DEAD_END_POLICY
++};
++
++void set_env_portable(const char * name, const char * value) {
++#ifdef _WIN32
++    _putenv_s(name, value != nullptr ? value : "");
++#else
++    if (value != nullptr && value[0] != '\0') {
++        setenv(name, value, 1);
++    } else {
++        unsetenv(name);
++    }
++#endif
++}
++
++void unset_env_portable(const char * name) {
++#ifdef _WIN32
++    _putenv_s(name, "");
++#else
++    unsetenv(name);
++#endif
++}
++
++struct ScopedEnvBackup {
++    std::vector<std::pair<std::string, std::pair<bool, std::string>>> saved;
++
++    explicit ScopedEnvBackup(const std::vector<const char *> & names) {
++        saved.reserve(names.size());
++        for (const char * name : names) {
++            const char * cur = std::getenv(name);
++            if (cur != nullptr) {
++                saved.push_back({ name, { true, std::string(cur) } });
++            } else {
++                saved.push_back({ name, { false, std::string() } });
++            }
++        }
++    }
++
++    ~ScopedEnvBackup() {
++        for (const auto & kv : saved) {
++            if (kv.second.first) {
++                set_env_portable(kv.first.c_str(), kv.second.second.c_str());
++            } else {
++                unset_env_portable(kv.first.c_str());
++            }
++        }
++    }
++};
++
++bool is_valid_type(const char * t) {
++    return std::strcmp(t, "bool") == 0 ||
++           std::strcmp(t, "int") == 0 ||
++           std::strcmp(t, "float") == 0 ||
++           std::strcmp(t, "string") == 0 ||
++           std::strcmp(t, "path") == 0;
++}
++
++bool is_valid_owner(const char * o) {
++    return std::strcmp(o, "engine") == 0 ||
++           std::strcmp(o, "cuda") == 0 ||
++           std::strcmp(o, "launcher") == 0 ||
++           std::strcmp(o, "turbo") == 0 ||
++           std::strcmp(o, "speculative") == 0 ||
++           std::strcmp(o, "test") == 0;
++}
++
++void test_registry_schema_and_dead_ends() {
++    constexpr size_t n_env   = sizeof(kEnvRegistry) / sizeof(kEnvRegistry[0]);
++    constexpr size_t n_turbo = sizeof(kTurboRegistry) / sizeof(kTurboRegistry[0]);
++    constexpr size_t n_de    = sizeof(kDeadEndPolicies) / sizeof(kDeadEndPolicies[0]);
++
++    assert(n_env >= 300);
++    assert(n_turbo == 9);
++    assert(n_de >= 14);
++
++    std::unordered_map<std::string, const EnvRegistryEntry *> by_name;
++    by_name.reserve(n_env);
++
++    for (size_t i = 0; i < n_env; ++i) {
++        const auto & e = kEnvRegistry[i];
++        assert(e.name != nullptr && e.name[0] != '\0');
++        assert(e.type != nullptr && is_valid_type(e.type));
++        assert(e.defval != nullptr);
++        assert(e.bounds != nullptr && e.bounds[0] != '\0');
++        assert(e.owner != nullptr && is_valid_owner(e.owner));
++        assert(e.dead_end_ref != nullptr && e.dead_end_ref[0] != '\0');
++        const auto inserted = by_name.emplace(e.name, &e);
++        assert(inserted.second);
++    }
++
++    for (size_t i = 0; i < n_env; ++i) {
++        const auto & e = kEnvRegistry[i];
++        if (std::strcmp(e.dead_end_ref, "NONE") != 0) {
++            assert(std::strncmp(e.dead_end_ref, "DE-", 3) == 0);
++            if (std::strcmp(e.name, "CHONK_OSTINATO_PIN_FRAC") == 0) {
++                char * end = nullptr;
++                const double v = std::strtod(e.defval, &end);
++                assert(end != e.defval && *end == '\0' && std::isfinite(v));
++                assert(v <= 0.65);
++                const auto it = by_name.find("CHONK_OSTINATO");
++                assert(it != by_name.end());
++                assert(std::strcmp(it->second->defval, "0") == 0);
++            } else {
++                const bool safe_off = (std::strcmp(e.defval, "0") == 0 || e.defval[0] == '\0');
++                assert(safe_off);
++            }
++        }
++    }
++
++    std::unordered_set<std::string> turbo_names;
++    for (size_t i = 0; i < n_turbo; ++i) {
++        const auto & t = kTurboRegistry[i];
++        assert(t.name != nullptr && t.name[0] != '\0');
++        assert(t.value != nullptr && t.value[0] != '\0');
++        assert(turbo_names.insert(t.name).second);
++        assert(by_name.find(t.name) != by_name.end());
++    }
++
++    std::unordered_set<std::string> policy_ids;
++    for (size_t i = 0; i < n_de; ++i) {
++        const auto & p = kDeadEndPolicies[i];
++        assert(p.ref != nullptr && std::strncmp(p.ref, "DE-", 3) == 0);
++        assert(p.policy_id != nullptr && p.policy_id[0] != '\0');
++        assert(p.rule != nullptr && p.rule[0] != '\0');
++        assert(policy_ids.insert(p.policy_id).second);
++    }
++
++    const char * required_dead_end_vars[] = {
++        "CHONK_OSTINATO",
++        "CHONK_OSTINATO_PIN_FRAC",
++        "CHONK_GLM_LOOP_EXIT",
++        "CHONK_NVME_IORING",
++        "CHONK_MM_SMALL_K",
++        "CHONK_ESE_GROUPED_MMVQ",
++        "CHONK_SUFFIX_COPY_LOCK",
++        "CHONK_ADAPTIVE_MTP_DP",
++        "CHONK_RIVET_SELFSPEC",
++        "CHONK_REAP_TRACE_PATH",
++    };
++    for (const char * name : required_dead_end_vars) {
++        const auto it = by_name.find(name);
++        assert(it != by_name.end());
++        assert(std::strcmp(it->second->dead_end_ref, "NONE") != 0);
++    }
++}
++
++void test_turbo_registry_parity() {
++    std::vector<const char *> names;
++    names.push_back("CHONK_TURBO");
++    for (const auto & t : kTurboRegistry) {
++        names.push_back(t.name);
++    }
++    ScopedEnvBackup backup(names);
++
++    for (const char * n : names) {
++        unset_env_portable(n);
++    }
++    assert(!chonk_turbo_enabled());
++    chonk_turbo_apply();
++    for (const auto & t : kTurboRegistry) {
++        const char * cur = std::getenv(t.name);
++        assert(cur == nullptr || cur[0] == '\0');
++    }
++
++    set_env_portable("CHONK_TURBO", "1");
++    assert(chonk_turbo_enabled());
++    chonk_turbo_apply();
++    for (const auto & t : kTurboRegistry) {
++        const char * cur = std::getenv(t.name);
++        assert(cur != nullptr);
++        assert(std::strcmp(cur, t.value) == 0);
++    }
++
++    for (const char * n : names) {
++        unset_env_portable(n);
++    }
++    set_env_portable("CHONK_NOVA_ALL", "0");
++    set_env_portable("LLAMA_NEMOCHONK_GDP3", "native");
++    set_env_portable("CHONK_TURBO", "1");
++    chonk_turbo_apply();
++
++    assert(std::strcmp(std::getenv("CHONK_NOVA_ALL"), "0") == 0);
++    assert(std::strcmp(std::getenv("LLAMA_NEMOCHONK_GDP3"), "native") == 0);
++    for (const auto & t : kTurboRegistry) {
++        if (std::strcmp(t.name, "CHONK_NOVA_ALL") == 0 ||
++            std::strcmp(t.name, "LLAMA_NEMOCHONK_GDP3") == 0) {
++            continue;
++        }
++        const char * cur = std::getenv(t.name);
++        assert(cur != nullptr);
++        assert(std::strcmp(cur, t.value) == 0);
++    }
++
++    unset_env_portable("CHONK_TURBO");
++    assert(!chonk_turbo_enabled());
++}
++
++void test_clean_env_defaults() {
++    std::vector<const char *> all_names;
++    all_names.reserve(sizeof(kEnvRegistry) / sizeof(kEnvRegistry[0]));
++    for (const auto & e : kEnvRegistry) {
++        all_names.push_back(e.name);
++    }
++    ScopedEnvBackup backup(all_names);
++    for (const char * name : all_names) {
++        unset_env_portable(name);
++    }
++
++    const chonk::AproConfig apro = chonk::AproConfig::from_env();
++    assert(!apro.enabled);
++
++    const chonk::LoopExitConfig loop_exit = chonk::LoopExitConfig::from_env();
++    assert(!loop_exit.enabled);
++    assert(!loop_exit.allow_prefill);
++
++    const chonk::BevyWaveConfig bevy = chonk::BevyWaveConfig::from_env();
++    assert(!bevy.enabled);
++    assert(!bevy.lookahead);
++
++    const chonk::RivetConfig rivet = chonk::RivetConfig::from_env();
++    assert(!rivet.enabled);
++    assert(rivet.min_kept_mass >= 0.125f);
++    assert(rivet.min_k_ratio >= 0.125f);
++
++    const chonk::OstinatoConfig ost = chonk::OstinatoConfig::from_env();
++    assert(!ost.enabled);
++
++    const chonk::PsrConfig psr = chonk::PsrConfig::from_env();
++    assert(!psr.enabled);
++
++    const chonk::CoPruneConfig coprune = chonk::CoPruneConfig::from_env();
++    assert(!coprune.enabled);
++
++    const chonk::HoptBeladyConfig hopt = chonk::HoptBeladyConfig::from_env();
++    assert(!hopt.enabled);
++
++    const chonk::SuffixAnchorConfig suffix = chonk::suffix_anchor_config_from_env();
++    assert(!suffix.enabled);
++
++    const chonk::StartupSeedConfig seed = chonk::StartupSeedConfig::from_env();
++    assert(!seed.enabled);
++
++    const chonk::HybridMultConfig hybrid = chonk::HybridMultConfig::from_env();
++    assert(!hybrid.enabled);
++
++    const chonk::Dfly21AdaptiveConfig dfly = chonk::dfly21_adaptive_config_from_env();
++    assert(!dfly.enabled);
++
++    assert(!chonk_ese::ese_grouped_parse_env(nullptr));
++    assert(!chonk_ese::ese_grouped_parse_env("0"));
++
++    assert(chonk::AeonsBudget::kWindowsFreeRamFloor == 8ULL * chonk::AeonsBudget::GiB);
++#ifdef _WIN32
++    assert(chonk::AeonsBudget::default_free_floor() == 8ULL * chonk::AeonsBudget::GiB);
++#else
++    assert(chonk::AeonsBudget::default_free_floor() == 4ULL * chonk::AeonsBudget::GiB);
++#endif
++
++    const chonk::HostTierOptions hto{};
++    assert(hto.chunk_bytes == 512ULL * 1024ULL * 1024ULL);
++    assert(hto.slot_align >= 64ULL);
++    assert((hto.slot_align & (hto.slot_align - 1ULL)) == 0ULL);
++    constexpr size_t kNvmeSectorAlign = 4096ULL;
++    assert((kNvmeSectorAlign & (kNvmeSectorAlign - 1ULL)) == 0ULL);
++    assert(hto.chunk_bytes % kNvmeSectorAlign == 0ULL);
++
++    const chonk::FootprintConfig fp = chonk::FootprintConfig::from_env();
++    assert(!fp.enabled);
++    assert(!fp.hopt_split);
++    const chonk::DraftPolicy::Limits lim{ 4, 8, 4, false, 1, 0, true };
++    const chonk::DraftPolicy policy(lim, chonk::DraftCostTable::from_env(), fp);
++    assert(!policy.footprint_enabled());
++    assert(!policy.footprint_config().hopt_split);
++}
++
++void test_malformed_numeric_inputs() {
++    const std::vector<const char *> watched = {
++        "CHONK_APRO_MOE",
++        "CHONK_APRO_HALF_LIFE",
++        "CHONK_APRO_THETA_PREFILL",
++        "CHONK_APRO_THETA_DECODE",
++        "CHONK_APRO_HOT_FRAC",
++        "CHONK_APRO_WARM_FRAC",
++        "CHONK_APRO_MIN_HOT",
++        "CHONK_APRO_MAX_UPGRADE",
++        "CHONK_GLM_LOOP_EXIT",
++        "CHONK_GLM_LOOP_EXIT_LAYERS",
++        "CHONK_GLM_LOOP_EXIT_BETA_THRESH",
++        "CHONK_GLM_LOOP_EXIT_MAX_KLD",
++        "CHONK_GLM_LOOP_EXIT_MAX_SINGLE_KLD",
++        "CHONK_GLM_LOOP_EXIT_KLD_WINDOW",
++        "CHONK_GLM_LOOP_EXIT_SHADOW_INTERVAL",
++        "CHONK_BEVY_WAVES",
++        "CHONK_BEVY_MIN_ROWS",
++        "CHONK_BEVY_MAX_ROWS",
++        "CHONK_BEVY_KILL_MIN_READY",
++        "CHONK_BEVY_KILL_WINDOW",
++        "CHONK_RIVET_SELFSPEC",
++        "CHONK_RIVET_K_DRAFT",
++        "CHONK_RIVET_MIN_K_RATIO",
++        "CHONK_RIVET_MIN_KEPT_MASS",
++        "CHONK_RIVET_MIN_ACCEPT",
++        "CHONK_RIVET_ACCEPT_WINDOW",
++        "CHONK_RIVET_AUTO_PAUSE",
++    };
++    ScopedEnvBackup backup(watched);
++
++    const char * bad_vals[] = {
++        "",
++        "36abc",
++        "99999999999999999999999999",
++        "NaN",
++        "inf",
++        "-inf",
++        "-1",
++        "0",
++    };
++
++    for (const char * bad : bad_vals) {
++        for (const char * name : watched) {
++            unset_env_portable(name);
++        }
++        set_env_portable("CHONK_APRO_MOE", bad);
++        set_env_portable("CHONK_GLM_LOOP_EXIT", bad);
++        set_env_portable("CHONK_BEVY_WAVES", bad);
++        set_env_portable("CHONK_RIVET_SELFSPEC", bad);
++        assert(!chonk::AproConfig::from_env().enabled);
++        assert(!chonk::LoopExitConfig::from_env().enabled);
++        assert(!chonk::BevyWaveConfig::from_env().enabled);
++        assert(!chonk::RivetConfig::from_env().enabled);
++    }
++
++    for (const char * bad : bad_vals) {
++        for (const char * name : watched) {
++            unset_env_portable(name);
++        }
++
++        set_env_portable("CHONK_APRO_MOE", "1");
++        set_env_portable("CHONK_APRO_HALF_LIFE", bad);
++        set_env_portable("CHONK_APRO_THETA_PREFILL", bad);
++        set_env_portable("CHONK_APRO_THETA_DECODE", bad);
++        set_env_portable("CHONK_APRO_HOT_FRAC", bad);
++        set_env_portable("CHONK_APRO_WARM_FRAC", bad);
++        set_env_portable("CHONK_APRO_MIN_HOT", bad);
++        set_env_portable("CHONK_APRO_MAX_UPGRADE", bad);
++        const chonk::AproConfig ac = chonk::AproConfig::from_env();
++        assert(ac.enabled);
++        assert(std::isfinite(ac.half_life) && ac.half_life >= 1.0f && ac.half_life <= 1e6f);
++        assert(std::isfinite(ac.theta_prefill) && ac.theta_prefill >= 0.0f && ac.theta_prefill <= 1.0f);
++        assert(std::isfinite(ac.theta_decode) && ac.theta_decode >= 0.0f && ac.theta_decode <= 1.0f);
++        assert(std::isfinite(ac.hot_vram_frac) && ac.hot_vram_frac >= 0.0f && ac.hot_vram_frac <= 1.0f);
++        assert(std::isfinite(ac.warm_ram_frac) && ac.warm_ram_frac >= 0.0f && ac.warm_ram_frac <= 1.0f);
++        assert(ac.min_hot_per_layer >= 0 && ac.min_hot_per_layer <= 1000000);
++        assert(ac.max_upgrade_per_step >= 0 && ac.max_upgrade_per_step <= 1000000);
++
++        set_env_portable("CHONK_GLM_LOOP_EXIT", "1");
++        set_env_portable("CHONK_GLM_LOOP_EXIT_LAYERS", bad);
++        set_env_portable("CHONK_GLM_LOOP_EXIT_BETA_THRESH", bad);
++        set_env_portable("CHONK_GLM_LOOP_EXIT_MAX_KLD", bad);
++        set_env_portable("CHONK_GLM_LOOP_EXIT_MAX_SINGLE_KLD", bad);
++        set_env_portable("CHONK_GLM_LOOP_EXIT_KLD_WINDOW", bad);
++        set_env_portable("CHONK_GLM_LOOP_EXIT_SHADOW_INTERVAL", bad);
++        const chonk::LoopExitConfig lc = chonk::LoopExitConfig::from_env();
++        assert(lc.enabled);
++        assert(lc.skip_layers >= 0);
++        assert(std::isfinite(lc.beta_thresh) && lc.beta_thresh >= 0.0f && lc.beta_thresh <= 1.0f);
++        assert(std::isfinite(lc.max_mean_kld) && lc.max_mean_kld >= 0.0f && lc.max_mean_kld <= 0.05f);
++        assert(std::isfinite(lc.max_single_kld) && lc.max_single_kld >= 0.0f && lc.max_single_kld <= 0.15f);
++        assert(lc.kld_window >= 1 && lc.kld_window <= 64);
++        assert(lc.shadow_interval >= 1 && lc.shadow_interval <= 4096);
++
++        set_env_portable("CHONK_BEVY_WAVES", "1");
++        set_env_portable("CHONK_BEVY_MIN_ROWS", bad);
++        set_env_portable("CHONK_BEVY_MAX_ROWS", bad);
++        set_env_portable("CHONK_BEVY_KILL_MIN_READY", bad);
++        set_env_portable("CHONK_BEVY_KILL_WINDOW", bad);
++        const chonk::BevyWaveConfig bc = chonk::BevyWaveConfig::from_env();
++        assert(bc.enabled);
++        assert(bc.min_rows >= 2 && bc.min_rows <= 64);
++        assert(bc.max_rows >= bc.min_rows && bc.max_rows <= 64);
++        assert(std::isfinite(bc.kill_min_ready_frac) && bc.kill_min_ready_frac >= 0.0f && bc.kill_min_ready_frac <= 1.0f);
++        assert(bc.kill_window >= 1 && bc.kill_window <= 256);
++
++        set_env_portable("CHONK_RIVET_SELFSPEC", "1");
++        set_env_portable("CHONK_RIVET_K_DRAFT", bad);
++        set_env_portable("CHONK_RIVET_MIN_K_RATIO", bad);
++        set_env_portable("CHONK_RIVET_MIN_KEPT_MASS", bad);
++        set_env_portable("CHONK_RIVET_MIN_ACCEPT", bad);
++        set_env_portable("CHONK_RIVET_ACCEPT_WINDOW", bad);
++        set_env_portable("CHONK_RIVET_AUTO_PAUSE", bad);
++        const chonk::RivetConfig rc = chonk::RivetConfig::from_env();
++        assert(rc.enabled);
++        assert(rc.k_draft >= 1 && rc.k_draft <= 8);
++        assert(std::isfinite(rc.min_k_ratio) && rc.min_k_ratio >= 0.0f && rc.min_k_ratio <= 1.0f);
++        assert(std::isfinite(rc.min_kept_mass) && rc.min_kept_mass >= 0.0f && rc.min_kept_mass <= 1.0f);
++        assert(std::isfinite(rc.min_accept_rate) && rc.min_accept_rate >= 0.0f && rc.min_accept_rate <= 1.0f);
++        assert(rc.accept_window >= 1 && rc.accept_window <= 128);
++    }
++}
++
++}
++
++int main() {
++    test_registry_schema_and_dead_ends();
++    test_turbo_registry_parity();
++    test_clean_env_defaults();
++    test_malformed_numeric_inputs();
++    return 0;
++}
 diff --git a/tests/chonk/test-chonk-ese-compact.cpp b/tests/chonk/test-chonk-ese-compact.cpp
 new file mode 100644
 index 0000000000000000000000000000000000000000..c2d94fe2da38c6c01ba6ec38bd940d72c4593049
@@ -101732,12 +103099,13 @@ index 0000000000000000000000000000000000000000..2f7c65c8a5bfdb380aee214c11ec9338
 +}
 diff --git a/tests/chonk/test-chonk-issue7-fixes.cpp b/tests/chonk/test-chonk-issue7-fixes.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..08996b7d5668465293425041aa1b74a5a979295e
+index 0000000000000000000000000000000000000000..e72140a75116f868e45c1050bb0979fbbcf784b1
 --- /dev/null
 +++ b/tests/chonk/test-chonk-issue7-fixes.cpp
-@@ -0,0 +1,81 @@
+@@ -0,0 +1,115 @@
 +#include "common.h"
 +#include "chonk/chonk-indexer.h"
++#include "ggml-cuda/chonk/chonk-prefill.cuh"
 +
 +#include <cstdlib>
 +#include <new>
@@ -101813,9 +103181,42 @@ index 0000000000000000000000000000000000000000..08996b7d5668465293425041aa1b74a5
 +    assert(chonk::strict_1d_cells(cells, 0, 3, 1, true));
 +}
 +
++static void test_radix_zero_alloc() {
++    static_assert(chonk_dsa::bitmap_cols == 65536, "chonk_dsa::bitmap_cols must be 65536");
++    const int64_t ncols_list[] = { 0, 2047, 2048, 32768, 65536, 65537, 131072, 1048576 };
++    const int64_t k_list[]     = { 0, 1, 32, 33, 2048, 2049 };
++    const int64_t nrows_list[] = { 0, 1, 2, 3, 16, 512 };
++    const int     thr_list[]   = { 0, 1, 2 };
++
++    const size_t before = allocations;
++    for (int64_t ncols : ncols_list) {
++        for (int64_t k : k_list) {
++            for (int64_t nrows : nrows_list) {
++                for (int thr : thr_list) {
++                    const bool expect = ncols >= 2048 && ncols <= 65536 &&
++                                        nrows > 0 && nrows > thr &&
++                                        k > 0 && k <= 2048;
++                    assert(chonk_dsa::radix_eligible(ncols, nrows, k, thr) == expect);
++                }
++            }
++        }
++    }
++    assert(chonk_dsa::bitmap_cols == 65536);
++    assert(!chonk_dsa::radix_eligible(65537, 16, 2048, 1));
++    assert(!chonk_dsa::radix_eligible(1048576, 512, 2048, 0));
++    assert(chonk_dsa::radix_eligible(65536, 16, 2048, 1));
++    assert(chonk_dsa::radix_eligible(2048, 2, 1, 1));
++    assert(!chonk_dsa::use_bitmaps(65537, true));
++    assert(!chonk_dsa::use_bitmaps(1048576, true));
++    assert(chonk_dsa::use_bitmaps(65536, true));
++    assert(!chonk_dsa::use_bitmaps(65536, false));
++    assert(allocations == before);
++}
++
 +int main() {
 +    test_mmproj();
 +    test_positions();
++    test_radix_zero_alloc();
 +}
 diff --git a/tests/chonk/test-chonk-lane2.cpp b/tests/chonk/test-chonk-lane2.cpp
 new file mode 100644
