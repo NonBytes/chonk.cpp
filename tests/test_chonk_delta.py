@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -80,9 +81,11 @@ def test_manifest_and_workflow():
     assert SLOT["slot"] == "05" and SLOT["running_added_count"] == 186
     assert SLOT["max_upstream_files"] == SLOT["max_upstream_add"] == SLOT["max_upstream_del"] == 0
     assert set(M["dead_end_policies"]) == {f"DE-{n:03}" for n in range(1, 23)}
-    assert len(set(M["required_ctests"])) == 41
-    assert len(set(M["build_targets"])) == 38
-    assert set(SLOT["new_ctests"]) <= set(M["required_ctests"]) & set(M["build_targets"])
+    assert len(set(M["required_ctests"])) == 42
+    assert len(set(M["build_targets"])) == 39
+    assert M["slots"][1]["slot"] == "06" and M["slots"][1]["running_added_count"] == 188
+    for slot in M["slots"]:
+        assert set(slot["new_ctests"]) <= set(M["required_ctests"]) & set(M["build_targets"])
     workflow = WORKFLOW.read_text(encoding="ascii")
     delta.workflow(workflow, M)
     assert "python3 scripts/check_chonk_delta.py --manifest scripts/chonk_delta.json" in workflow
@@ -90,14 +93,29 @@ def test_manifest_and_workflow():
 
 def test_live_patch_matches_chonk_delta_manifest():
     digest = hashlib.sha256(PATCH.read_bytes()).hexdigest()
-    previous = digest == M["baseline_patch_sha256"]
-    args = ["baseline"] if previous else ["05", "--launcher", ROOT / "chonk_launch.py"]
+    if digest == M["baseline_patch_sha256"]:
+        args = ["baseline"]
+    else:
+        slot = "05" if digest == "8a2d0c1d2bd21e2897acaf0cc7bda544d7ee26b422c7e11ec2b75a972effaf52" else "06"
+        args = [slot, "--launcher", ROOT / "chonk_launch.py"]
     result = invoke("--patch", PATCH, "--workflow", WORKFLOW, "--slot", *args)
     assert result.returncode == 0, result.stderr
 
 
 def test_slot_05_preserves_every_upstream_edit():
     files = delta.parse_patch(PATCH.read_bytes().decode())
+    slot = M["slots"][1]
+    if slot["added_engine_files"][0] in files:
+        llama_src = os.environ.get("CHONK_LLAMA_SRC")
+        base_repo = Path(llama_src) if llama_src else (ROOT / "llama_src")
+        if not llama_src and not (base_repo / ".git").exists():
+            pytest.skip("Set CHONK_LLAMA_SRC to verify per-slot upstream line budgets against pinned base")
+        previous = delta.parse_patch(delta.git("show", "38a9f9f969bc4e85d787e03242d32bed274d15a2:patches/chonk-v2.4.patch",
+                                              cwd=ROOT))
+        stats = delta.patch_stats(previous, files, M["upstream_allowlist"],
+                                  base_repo=base_repo, base_commit=M["base_commit"])
+        delta.check_budget(stats, slot)
+        files = previous
     edits = {path: file.edits for path, file in files.items() if not file.added}
     digest = hashlib.sha256(json.dumps(edits, sort_keys=True).encode()).hexdigest()
     assert digest == M["baseline_upstream_sha256"]
@@ -204,6 +222,23 @@ def test_launcher_default_on(tmp_path, source):
 
 def test_unapproved_prefix(tmp_path):
     run(tmp_path, candidate().replace(SLOT["added_engine_files"][-1], "src/rogue.cpp"), error="unapproved new file")
+
+
+@pytest.mark.parametrize("added,deleted", [(23, 0), (22, 1)])
+def test_per_file_budget_below_slot_totals(added, deleted):
+    slot = M["slots"][1]
+    path = "src/llama-context.cpp"
+    assert added < slot["max_upstream_add"] and deleted < slot["max_upstream_del"]
+    delta.check_budget({path: (22, 0)}, slot)
+    with pytest.raises(ValueError, match=path):
+        delta.check_budget({path: (added, deleted)}, slot)
+
+
+def test_patch_stats_preserves_form_feed(monkeypatch):
+    monkeypatch.setattr(delta, "git", lambda *args, **kwargs: "first\fline\nsecond\n")
+    before = {FIRST: delta.File(False, "", [])}
+    after = {FIRST: delta.File(False, "", [(1, "-second"), (2, "+changed")])}
+    assert delta.patch_stats(before, after, [FIRST], ROOT, M["base_commit"]) == {FIRST: (1, 1)}
 
 
 def test_upstream_line_budget(tmp_path):

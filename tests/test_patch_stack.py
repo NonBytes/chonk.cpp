@@ -111,7 +111,7 @@ def test_patch_touches_expected_files_once(patch_text: str) -> None:
     }
     assert expected <= set(files), f"Missing from the patch: {sorted(expected - set(files))}"
     new = patch_text.count("\nnew file mode ")
-    assert (len(files) - new, new) == (99, 186), "Update the file counts in README.md and docs/BENCHMARKS.md too"
+    assert (len(files) - new, new) == (99, 188), "Update the file counts in README.md and docs/BENCHMARKS.md too"
 
 
 # --- features that must stay in the engine --------------------------------------------
@@ -319,6 +319,12 @@ FEATURES: dict[str, tuple[str, ...]] = {
         "run_direct",
         "submit_async",
         "CHONK_NVME_SHADOW_PREFETCH",
+    ),
+    "pr8-slot06-phase-ledger": (
+        "llama_chonk_phase_snapshot",
+        "llama_chonk_phase_tag",
+        "llama_chonk_phase_commit",
+        "test-chonk-phase-ledger",
     ),
     "pr7-slot05-delta-env-guard": (
         "CHONK_ENV_ENTRY",

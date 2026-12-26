@@ -107,13 +107,50 @@ def check_budget(stats, slot):
             adds <= slot["max_upstream_add"] and dels <= slot["max_upstream_del"],
             f"slot {slot['slot']} upstream budget exceeded: {len(stats)} files +{adds}/-{dels}, "
             f"disallowed {extra}")
+    if "upstream_file_budgets" in slot:
+        for path, (added, deleted) in stats.items():
+            limit = slot["upstream_file_budgets"].get(path)
+            require(limit is not None and added <= limit["add"] and deleted <= limit["del"],
+                    f"slot {slot['slot']} upstream budget exceeded for {path}: +{added}/-{deleted}")
 
 
-def patch_stats(before, after, paths):
+def apply_edits(base_lines, edits):
+    out = []
+    cur = 0
+    for pos, line in edits:
+        if pos > cur:
+            out.extend(base_lines[cur:pos])
+            cur = pos
+        if line[0] == "-":
+            require(cur < len(base_lines) and base_lines[cur] == line[1:], f"base mismatch at {cur}")
+            cur += 1
+        else:
+            out.append(line[1:])
+    out.extend(base_lines[cur:])
+    return out
+
+
+def patch_stats(before, after, paths, base_repo=None, base_commit=None):
     stats = {}
     for path in paths:
         old, new = before[path].edits, after[path].edits
         if old == new:
+            continue
+        if base_repo is not None and base_commit:
+            base_text = git("show", f"{base_commit}:{path}", cwd=base_repo)
+            base_lines = base_text.removesuffix("\n").split("\n") if base_text else []
+            a_lines = apply_edits(base_lines, old)
+            b_lines = apply_edits(base_lines, new)
+            if a_lines == b_lines:
+                continue
+            changes = difflib.SequenceMatcher(None, a_lines, b_lines, autojunk=False)
+            adds = dels = 0
+            for op, a, b, c, d in changes.get_opcodes():
+                if op == "equal":
+                    continue
+                dels += b - a
+                adds += d - c
+            stats[path] = adds, dels
             continue
         changes = difflib.SequenceMatcher(None, old, new, autojunk=False)
         adds = dels = 0
