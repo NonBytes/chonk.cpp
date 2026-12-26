@@ -416,7 +416,8 @@
     "test-chonk-kld-math",
     "test-chonk-tiny-moe-sha",
     "test-chonk-trajectory",
-    "test-chonk-host-reservation"
+    "test-chonk-host-reservation",
+    "test-chonk-nvme-pipeline"
   ],
   "build_targets": [
     "test-chonk-prefill",
@@ -461,7 +462,8 @@
     "test-chonk-kld-math",
     "test-chonk-tiny-moe-sha",
     "test-chonk-trajectory",
-    "test-chonk-host-reservation"
+    "test-chonk-host-reservation",
+    "test-chonk-nvme-pipeline"
   ],
   "slots": [
     {
@@ -573,6 +575,34 @@
       ],
       "flags": [
         "CHONK_HOST_RESERVATIONS"
+      ],
+      "required_receipts": []
+    },
+    {
+      "slot": "09",
+      "milestone": "v3.0",
+      "max_upstream_files": 1,
+      "max_upstream_add": 126,
+      "max_upstream_del": 32,
+      "allowed_upstream_paths": [
+        "src/llama-moe-cache.cpp"
+      ],
+      "upstream_file_budgets": {
+        "src/llama-moe-cache.cpp": {
+          "add": 126,
+          "del": 32
+        }
+      },
+      "added_engine_files": [
+        "src/chonk/read-ticket.h",
+        "tests/chonk/test-chonk-nvme-pipeline.cpp"
+      ],
+      "running_added_count": 196,
+      "new_ctests": [
+        "test-chonk-nvme-pipeline"
+      ],
+      "flags": [
+        "CHONK_TIER_ENGINE"
       ],
       "required_receipts": []
     }

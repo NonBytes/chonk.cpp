@@ -179,6 +179,7 @@ def test_frontier():
 
 
 @pytest.mark.parametrize("change,reason", [
+    ({"slot": "07"}, "T0_HYGIENE"),
     ({"added": 188}, "T0_COUNTS"), ({"manifest_sha256": "0" * 64}, "STALE_MANIFEST"),
     ({"hygiene_passed": False}, "T0_HYGIENE"), ({"required_ctests": []}, "T0_INVENTORY"),
 ])
