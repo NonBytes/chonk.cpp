@@ -418,7 +418,8 @@
     "test-chonk-trajectory",
     "test-chonk-host-reservation",
     "test-chonk-nvme-pipeline",
-    "test-chonk-prefill-tier"
+    "test-chonk-prefill-tier",
+    "test-chonk-prefetch-credit"
   ],
   "build_targets": [
     "test-chonk-prefill",
@@ -465,7 +466,8 @@
     "test-chonk-trajectory",
     "test-chonk-host-reservation",
     "test-chonk-nvme-pipeline",
-    "test-chonk-prefill-tier"
+    "test-chonk-prefill-tier",
+    "test-chonk-prefetch-credit"
   ],
   "slots": [
     {
@@ -643,6 +645,34 @@
       ],
       "flags": [
         "CHONK_PREFILL_TIER"
+      ],
+      "required_receipts": []
+    },
+    {
+      "slot": "11",
+      "milestone": "v3.0",
+      "max_upstream_files": 1,
+      "max_upstream_add": 58,
+      "max_upstream_del": 12,
+      "allowed_upstream_paths": [
+        "src/llama-moe-cache.cpp"
+      ],
+      "upstream_file_budgets": {
+        "src/llama-moe-cache.cpp": {
+          "add": 58,
+          "del": 12
+        }
+      },
+      "added_engine_files": [
+        "src/chonk/prefetch-credit.h",
+        "tests/chonk/test-chonk-prefetch-credit.cpp"
+      ],
+      "running_added_count": 200,
+      "new_ctests": [
+        "test-chonk-prefetch-credit"
+      ],
+      "flags": [
+        "CHONK_PREDICTIVE_BUDGET"
       ],
       "required_receipts": []
     }
