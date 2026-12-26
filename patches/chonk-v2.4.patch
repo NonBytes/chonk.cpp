@@ -41796,10 +41796,10 @@ index 0000000000000000000000000000000000000000..810bb43eab3ac0f17bdce01cba5300d1
 +#endif
 diff --git a/src/chonk/chonk-env-registry.inc b/src/chonk/chonk-env-registry.inc
 new file mode 100644
-index 0000000000000000000000000000000000000000..2fbe5b5c090543da0ee8b7fe607b9cde5e71d408
+index 0000000000000000000000000000000000000000..fc6a119af5aebea9943fa01dd4d853e2b9ee8e47
 --- /dev/null
 +++ b/src/chonk/chonk-env-registry.inc
-@@ -0,0 +1,422 @@
+@@ -0,0 +1,423 @@
 +#ifndef CHONK_ENV_ENTRY
 +#define CHONK_ENV_ENTRY(name, type, defval, bounds, owner, dead_end_ref)
 +#define CHONK_ENV_ENTRY_DEFINED_LOCALLY 1
@@ -41890,6 +41890,7 @@ index 0000000000000000000000000000000000000000..2fbe5b5c090543da0ee8b7fe607b9cde
 +CHONK_ENV_ENTRY("CHONK_DUAL_PIPE_MIN_CPU", "int", "2", "0..64", "engine", "NONE")
 +CHONK_ENV_ENTRY("CHONK_DUAL_PIPE_WIDE_TOKENS", "int", "0", "0..127", "engine", "NONE")
 +CHONK_ENV_ENTRY("CHONK_ESE_GROUPED_MMVQ", "bool", "0", "0..1", "cuda", "DE-021")
++CHONK_ENV_ENTRY("CHONK_EXPERT_PACK", "path", "", "free", "engine", "NONE")
 +CHONK_ENV_ENTRY("CHONK_EXSPEC_FIXED_K", "int", "-1", "-1..3", "speculative", "NONE")
 +CHONK_ENV_ENTRY("CHONK_FAST_ALLOW_UNVERIFIED_ROUTER", "bool", "0", "0..1", "engine", "NONE")
 +CHONK_ENV_ENTRY("CHONK_FAST_PSR", "bool", "0", "0..1", "engine", "NONE")
@@ -47839,6 +47840,622 @@ index 0000000000000000000000000000000000000000..32ce49406bb6fc78967c9308bd60138c
 +};
 +
 +} // namespace chonk
+diff --git a/src/chonk/expert-pack.h b/src/chonk/expert-pack.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..52d4b304a0a59929e7260a8a154ff2ef5db83d7d
+--- /dev/null
++++ b/src/chonk/expert-pack.h
+@@ -0,0 +1,610 @@
++#pragma once
++
++#include "ggml.h"
++#include "gguf.h"
++#include "read-ticket.h"
++
++#include <algorithm>
++#include <array>
++#include <cctype>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <limits>
++#include <map>
++#include <memory>
++#include <set>
++#include <stdexcept>
++#include <string>
++#include <tuple>
++#include <utility>
++#include <vector>
++
++namespace chonk::cpk4 {
++
++using u8 = uint8_t;
++using u32 = uint32_t;
++using u64 = uint64_t;
++using Digest = std::array<u8,32>;
++constexpr size_t A = 4096, M = 1048576;
++static_assert(sizeof(size_t) == 8, "CPK4 requires 64-bit offsets");
++
++inline void check(bool valid) {
++    if (!valid) { throw std::runtime_error("invalid CPK4 or source"); }
++}
++inline u64 plus(u64 a, u64 b) {
++    check(b <= UINT64_MAX-a);
++    return a+b;
++}
++inline u64 product(u64 a, u64 b) {
++    check(!b || a <= UINT64_MAX/b);
++    return a*b;
++}
++inline u64 round_up(u64 n, u64 a) {
++    return plus(n,a-1) & ~(a-1);
++}
++inline u64 le(const u8 * p, int n = 8) {
++    u64 x = 0;
++    while (n) { x = (x<<8) | p[--n]; }
++    return x;
++}
++inline bool zero(const u8 * p, size_t n) {
++    return std::all_of(p,p+n,[](u8 b){ return b==0; });
++}
++
++class Sha256 {
++    std::array<u32,8> h = {0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,
++                           0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19};
++    u8 tail[64]{};
++    u64 count = 0;
++    static u32 r(u32 x, int k) { return (x >> k) | (x << (32-k)); }
++    void compress(const u8 * p) {
++        static constexpr u32 k[64] = {
++            0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
++            0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
++            0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
++            0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
++            0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
++            0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
++            0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
++            0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2};
++        u32 w[64];
++        auto [a,b,c,d,e,f,g,z] = h;
++        for (int i=0; i<64; ++i) {
++            if (i<16) {
++                w[i]=(u32(p[0])<<24)|(u32(p[1])<<16)|(u32(p[2])<<8)|p[3];
++                p+=4;
++            } else {
++                const u32 x=w[i-15], y=w[i-2];
++                w[i]=w[i-16]+(r(x,7)^r(x,18)^(x>>3))+w[i-7]+(r(y,17)^r(y,19)^(y>>10));
++            }
++            const u32 t=z+(r(e,6)^r(e,11)^r(e,25))+((e&f)^(~e&g))+k[i]+w[i];
++            const u32 v=(r(a,2)^r(a,13)^r(a,22))+((a&b)^(b&c)^(c&a));
++            z=g; g=f; f=e; e=d+t; d=c; c=b; b=a; a=t+v;
++        }
++        h[0]+=a; h[1]+=b; h[2]+=c; h[3]+=d; h[4]+=e; h[5]+=f; h[6]+=g; h[7]+=z;
++    }
++public:
++    void add(const u8 * data, size_t n) {
++        size_t pos=count%64;
++        count+=n;
++        if (pos) {
++            const size_t l=(std::min)(n,64-pos);
++            std::memcpy(tail+pos,data,l);
++            if (pos+l==64) { compress(tail); }
++            data+=l; n-=l;
++        }
++        while (n>=64) { compress(data); data+=64; n-=64; }
++        if (n) { std::memcpy(tail,data,n); }
++    }
++    Digest finish() {
++        const u64 bits=count*8;
++        u8 end[72]={0x80};
++        size_t n=1+((119-count%64)%64);
++        for (int i=7; i>=0; --i) { end[n++]=u8(bits>>(8*i)); }
++        add(end,n);
++        Digest d{};
++        for (size_t i=0; i<32; ++i) { d[i]=u8(h[i/4]>>(24-8*(i%4))); }
++        return d;
++    }
++};
++inline Digest sha(const u8 * p, size_t n) {
++    Sha256 s;
++    s.add(p,n);
++    return s.finish();
++}
++
++class File {
++    struct Close { void operator()(FILE * fp) const { std::fclose(fp); } };
++    std::unique_ptr<FILE,Close> f;
++public:
++    explicit File(const std::string & path) : f(ggml_fopen(path.c_str(),"rb")) {
++        check(bool(f));
++    }
++    FILE * get() const { return f.get(); }
++    void seek(u64 off, int whence=SEEK_SET) const {
++        check(off<=INT64_MAX);
++#ifdef _WIN32
++        check(_fseeki64(get(),int64_t(off),whence)==0);
++#else
++        check(fseeko(get(),off_t(off),whence)==0);
++#endif
++    }
++    u64 length() const {
++        seek(0,SEEK_END);
++#ifdef _WIN32
++        const auto n=_ftelli64(get());
++#else
++        const auto n=ftello(get());
++#endif
++        check(n>=0);
++        seek(0);
++        return u64(n);
++    }
++    void read(u64 off, u8 * buf, size_t n) const {
++        seek(off);
++        check(std::fread(buf,1,n,get())==n);
++    }
++    Digest hash(std::vector<u8> & scratch) const {
++        const u64 total=length();
++        check(total<=UINT64_MAX/8);
++        Sha256 s;
++        for (u64 i=0; i<total;) {
++            const size_t n=(std::min)(total-i,u64(scratch.size()));
++            check(n && std::fread(scratch.data(),1,n,get())==n);
++            s.add(scratch.data(),n);
++            i+=n;
++        }
++        return s.finish();
++    }
++};
++
++struct Geometry { size_t slot=0, slots=0, qd=0; };
++inline Geometry geometry(size_t largest, size_t original, size_t budget, size_t limit,
++                         size_t workers, size_t qd, size_t descriptors=64) {
++    if (!largest || !original || original%M || !qd || qd>64 || !workers || workers>32 || !descriptors) { return {}; }
++    budget=(std::min)(budget,256*M);
++    const size_t cap=(std::min)({limit,32*M,budget/2})/M*M;
++    if (cap<original) { return {}; }
++    const size_t t=(std::max)(original,((std::min)(largest,cap)+M-1)/M*M);
++    const size_t slots=(std::min)(budget/t,(std::max)({size_t(16),4*workers,2*qd}));
++    return {t,slots,(std::min)({qd,slots,descriptors})};
++}
++inline bool compatible(size_t offset, size_t length, size_t address) {
++    return offset && length && address && !(A%offset || A%length || A%address);
++}
++struct Part {
++    u32 shard=0, ordinal=0, type=0, role=0;
++    u64 x=0, y=0, experts=0, base=0, stride=0, rel=0;
++    auto key() const { return std::make_pair(shard,ordinal); }
++};
++struct Row {
++    std::array<Part,3> part{};
++    u32 layer=0;
++    u64 experts=0, width=0, offset=0, first_chunk=0, chunks=0;
++};
++struct Source { std::string path; size_t size; };
++using Live = std::map<std::pair<u32,u32>,const ggml_tensor *>;
++struct Match { size_t row; u32 part; };
++struct Job {
++    size_t row=0;
++    u32 expert=0;
++    u64 offset=0, bytes=0, generation=0;
++};
++
++inline int role_of(const std::string & name, u32 & layer) {
++    if (name.compare(0,4,"blk.")!=0) { return -1; }
++    size_t j=name.find('.',4);
++    if (j==std::string::npos || j==4 || (j>5 && name[4]=='0')) { return -1; }
++    const auto suffix=name.substr(j);
++    int role=suffix==".ffn_gate_exps.weight" ? 0 : suffix==".ffn_up_exps.weight" ? 1 :
++             suffix==".ffn_down_exps.weight" ? 2 : -1;
++    if (role<0) { return -1; }
++    u64 id=0;
++    for (size_t i=4; i<j; ++i) {
++        check(name[i]>='0' && name[i]<='9');
++        id=id*10+u64(name[i]-'0');
++        check(id<=INT32_MAX);
++    }
++    layer=u32(id);
++    return role;
++}
++
++class Pack {
++    std::vector<Row> rows_;
++    std::vector<u8> index;
++    u64 hashes=0, end=0, largest=0;
++    bool enabled=false;
++    void load(const std::string & path, const std::vector<Source> & sources, const Live & live) {
++        check(!path.empty() && !sources.empty() && sources.size()<65536);
++        File pack(path);
++        end=pack.length();
++        check(end>=2*A && end%A==0);
++        std::array<u8,A> h{};
++        pack.read(0,h.data(),A);
++        check(std::memcmp(h.data(),"CHONKPK4",8)==0 && le(&h[8],4)==1 && le(&h[12],4)==0 &&
++              le(&h[16],4)==A && le(&h[20],4)==M && le(&h[24])==sources.size() &&
++              le(&h[72])==end && zero(&h[144],A-144));
++        std::vector<File> files;
++        std::map<u32,Row> groups;
++        std::set<std::string> names;
++        u64 total=0, declared=0;
++        for (u32 s=0; s<sources.size(); ++s) {
++            files.emplace_back(sources[s].path);
++            auto & file=files.back();
++            check(file.length()==sources[s].size);
++            std::unique_ptr<gguf_context,decltype(&gguf_free)> context(
++                gguf_init_from_file_ptr(file.get(),{true,nullptr}),&gguf_free);
++            auto * ctx=context.get();
++            check(ctx && gguf_get_version(ctx)==3);
++            const auto no=gguf_find_key(ctx,"split.no");
++            const auto count=gguf_find_key(ctx,"split.count");
++            const auto nt=gguf_find_key(ctx,"split.tensors.count");
++            if (sources.size()>1 || no>=0 || count>=0 || nt>=0) {
++                check(no>=0 && count>=0 && nt>=0 && gguf_get_kv_type(ctx,no)==GGUF_TYPE_UINT16 &&
++                      gguf_get_kv_type(ctx,count)==GGUF_TYPE_UINT16 && gguf_get_kv_type(ctx,nt)==GGUF_TYPE_INT32 &&
++                      gguf_get_val_u16(ctx,no)==s && gguf_get_val_u16(ctx,count)==sources.size());
++                const int32_t n=gguf_get_val_i32(ctx,nt);
++                check(n>0 && (!declared || declared==u64(n)));
++                declared=u64(n);
++            }
++            const auto num=gguf_get_n_tensors(ctx);
++            check(num>=0 && num<=UINT32_MAX);
++            total=plus(total,u64(num));
++            for (int64_t i=0; i<num; ++i) {
++                const std::string name=gguf_get_tensor_name(ctx,i);
++                check(names.insert(name).second);
++                const u64 base=plus(gguf_get_data_offset(ctx),gguf_get_tensor_offset(ctx,i));
++                const u64 size=gguf_get_tensor_size(ctx,i);
++                check(plus(base,size)<=sources[s].size);
++                u32 layer=0;
++                int role=role_of(name,layer);
++                if (role<0) { continue; }
++                const auto t=gguf_get_tensor_type(ctx,i);
++                const auto * ne=gguf_get_tensor_ne(ctx,i);
++                check(ne[0]>0 && ne[1]>0 && ne[2]>0 && ne[2]<=INT32_MAX && ne[3]==1 &&
++                      ggml_blck_size(t)>0 && ne[0]%ggml_blck_size(t)==0);
++                u64 stride=product(ggml_row_size(t,ne[0]),u64(ne[1]));
++                check(stride && product(stride,u64(ne[2]))==size);
++                Row & row=groups[layer];
++                row.layer=layer;
++                row.part[role]={s,u32(i),u32(t),u32(role),u64(ne[0]),u64(ne[1]),u64(ne[2]),base,stride,0};
++            }
++        }
++        check(!declared || declared==total);
++        u64 n=0, k=0, bytes=0;
++        for (auto & item: groups) {
++            auto & row=item.second;
++            auto & a=row.part;
++            if (!a[0].stride || !a[1].stride || !a[2].stride) { continue; }
++            row.experts=a[0].experts;
++            check(row.experts==a[1].experts && row.experts==a[2].experts &&
++                  a[0].x==a[1].x && a[0].x==a[2].y && a[0].y==a[1].y && a[0].y==a[2].x);
++            std::sort(a.begin(),a.end(),[](const Part & x,const Part & y){return x.key()<y.key();});
++            for (auto & p:a) {
++                p.rel=round_up(row.width,256);
++                row.width=plus(p.rel,p.stride);
++            }
++            row.width=round_up(row.width,A);
++            row.chunks=round_up(row.width,M)/M;
++            check(row.chunks<=UINT32_MAX);
++            largest=(std::max)(largest,row.width);
++            n=plus(n,row.experts);
++            k=plus(k,product(row.experts,row.chunks));
++            bytes=plus(bytes,product(row.experts,row.width));
++            rows_.push_back(row);
++        }
++        std::sort(rows_.begin(),rows_.end(),[](const Row & a,const Row & b){return a.part[0].key()<b.part[0].key();});
++        const u64 r=rows_.size(), ro=A+40*sources.size(), co=plus(ro,product(32,r));
++        const u64 bo=plus(co,product(192,r));
++        hashes=plus(bo,product(32,n));
++        const u64 used=plus(hashes,product(32,k)), start=round_up(used,A);
++        check(r && le(&h[32])==r && le(&h[40])==3*r && le(&h[48])==n && le(&h[56])==k &&
++              le(&h[64])==start && start<=256*M && plus(start,bytes)==end);
++        index.resize(start);
++        pack.read(0,index.data(),start);
++        check(std::memcmp(index.data(),h.data(),A)==0 && zero(index.data()+used,start-used));
++        std::fill(index.begin()+112,index.begin()+144,0);
++        check(std::memcmp(sha(index.data(),start).data(),&h[112],32)==0 &&
++              std::memcmp(sha(index.data()+A,40*sources.size()).data(),&h[80],32)==0);
++        std::vector<u8> buf(M), expected(M);
++        for (size_t s=0; s<files.size(); ++s) {
++            const auto * p=index.data()+A+40*s;
++            check(le(p)==sources[s].size && std::memcmp(files[s].hash(buf).data(),p+8,32)==0);
++        }
++        u64 b=0, chunk=0, off=start;
++        for (size_t i=0; i<r; ++i) {
++            Row & row=rows_[i];
++            row.offset=off;
++            row.first_chunk=chunk;
++            const auto * q=index.data()+ro+32*i;
++            check(le(q)==3*i && le(q+8,4)==3 && le(q+12,4)==row.experts && le(q+16)==b && le(q+24)==row.width);
++            for (size_t j=0; j<3; ++j) {
++                const Part & p=row.part[j];
++                const auto * t=index.data()+co+64*(3*i+j);
++                check(le(t,4)==p.shard && le(t+4,4)==p.ordinal && le(t+8,4)==p.type && !le(t+12,4) &&
++                      le(t+16)==p.x && le(t+24)==p.y && le(t+32)==row.experts && le(t+40)==p.base &&
++                      le(t+48)==p.stride && le(t+56)==p.rel);
++            }
++            for (u32 e=0; e<row.experts; ++e,++b,off+=row.width) {
++                const auto * z=index.data()+bo+32*b;
++                check(le(z)==off && le(z+8)==chunk && le(z+16,4)==row.chunks && le(z+20,4)==e && le(z+24)==i);
++                for (size_t c=0; c<row.width; c+=M,++chunk) {
++                    const size_t len=(std::min)(M,size_t(row.width-c));
++                    pack.read(off+c,buf.data(),len);
++                    check(std::memcmp(sha(buf.data(),len).data(),index.data()+hashes+32*chunk,32)==0);
++                    std::fill_n(expected.data(),len,0);
++                    for (const auto & p:row.part) {
++                        const size_t l=(std::max)(c,size_t(p.rel)), hix=(std::min)(c+len,size_t(p.rel+p.stride));
++                        if (hix>l) {
++                            const size_t off_in_stack=e*p.stride+(l-p.rel);
++                            files[p.shard].read(p.base+off_in_stack,expected.data()+(l-c),hix-l);
++                            auto it=live.find({row.layer,p.role});
++                            if (it!=live.end()) {
++                                const auto * w=it->second;
++                                check(ggml_nbytes(w)==p.stride*p.experts &&
++                                      !std::memcmp(expected.data()+(l-c),static_cast<const u8 *>(w->data)+off_in_stack,hix-l));
++                            }
++                        }
++                    }
++                    check(std::memcmp(buf.data(),expected.data(),len)==0);
++                }
++            }
++        }
++        check(chunk==k && b==n && off==end && pack.length()==end);
++    }
++public:
++    bool open(const std::string & path, const std::vector<Source> & src, const Live & live={}) noexcept {
++        *this=Pack{};
++        try {
++            load(path,src,live);
++            enabled=true;
++        } catch (...) {
++            *this=Pack{};
++        }
++        return enabled;
++    }
++    void disable() { enabled=false; }
++    bool ready() const { return enabled; }
++    size_t file_size() const { return end; }
++    size_t max_blob() const { return largest; }
++    const std::vector<Row> & rows() const { return rows_; }
++    bool plan(size_t i, u32 e, u64 gen, size_t capacity, Job & job) const {
++        job={};
++        if (!enabled || !gen || i>=rows_.size()) { return false; }
++        const Row & row=rows_[i];
++        if (e>=row.experts || row.width>capacity) { return false; }
++        job={i,e,row.offset+e*row.width,row.width,gen};
++        return true;
++    }
++    bool accept(const Job & job, u64 gen, const u8 * data, size_t n) const {
++        Job expected{};
++        if (!data || uintptr_t(data)%A || !plan(job.row,job.expert,gen,n,expected) ||
++            job.generation!=gen || job.offset!=expected.offset || job.bytes!=n || expected.bytes!=n) { return false; }
++        const Row & row=rows_[job.row];
++        size_t k=row.first_chunk+job.expert*row.chunks;
++        for (size_t c=0; c<n; c+=M,++k) {
++            if (std::memcmp(sha(data+c,(std::min)(M,n-c)).data(),index.data()+hashes+32*k,32)) { return false; }
++        }
++        return true;
++    }
++};
++
++using Bindings = std::map<const ggml_tensor *,Match>;
++
++template<class Model>
++inline Bindings bind_model(const Pack & pack, const Model & model) {
++    Bindings out;
++    const auto maps=model.get_mappings();
++    for (size_t i=0; i<pack.rows().size(); ++i) {
++        const auto & row=pack.rows()[i];
++        if (row.layer>=model.layers.size()) { continue; }
++        const auto & l=model.layers[row.layer];
++        const ggml_tensor * weights[3]={l.ffn_gate_exps,l.ffn_up_exps,l.ffn_down_exps};
++        bool ok=!l.ffn_gate_up_exps;
++        for (const Part & p:row.part) {
++            const auto * w=weights[p.role];
++            if (!w || !w->data || w->view_src || !ggml_is_contiguous(w) ||
++                p.shard>=maps.size() || !maps[p.shard].addr || p.base>maps[p.shard].size ||
++                p.stride*p.experts>maps[p.shard].size-p.base ||
++                static_cast<const u8 *>(maps[p.shard].addr)+p.base!=w->data ||
++                p.type!=u32(w->type) || p.x!=u64(w->ne[0]) || p.y!=u64(w->ne[1]) ||
++                p.experts!=u64(w->ne[2]) || w->ne[3]!=1 || w->nb[2]!=p.stride ||
++                ggml_nbytes(w)!=p.stride*p.experts) { ok=false; break; }
++        }
++        if (ok) {
++            for (u32 j=0; j<3; ++j) { check(out.emplace(weights[row.part[j].role],Match{i,j}).second); }
++        }
++    }
++    return out;
++}
++
++struct Group {
++    Job job;
++    std::array<std::vector<size_t>,3> users;
++    bool published=false;
++};
++
++struct Stats {
++    u64 attempted=0, packed=0, rejected=0, useful=0, stored=0, rejected_bytes=0;
++};
++
++inline bool publishable(const DemandUploadAdapter & a) {
++    return a.acquire_stage && a.release_stage && (a.submit_os || a.submit_os_ex) &&
++           a.reap_os && (a.wait_stage_fence || a.sync_h2d);
++}
++
++template<class Ranges, class Publish>
++inline std::vector<u8> dispatch(Pack & pack, const Bindings & bindings,
++        u32 file, size_t slot, u64 generation, const Ranges & ranges,
++        DemandReadEngine & engine, DemandUploadAdapter adp, Stats & stats, Publish publish) {
++    std::vector<u8> used(ranges.size(),0);
++    if (!pack.ready() || !engine.active() || !generation || slot%M || !publishable(adp)) { return used; }
++    std::map<std::pair<size_t,u32>,Group> groups;
++    for (size_t i=0; i<ranges.size(); ++i) {
++        const auto & r=ranges[i];
++        const auto it=bindings.find(r.pack_weight);
++        if (it==bindings.end() || !r.pack_weight || !r.src || !r.dst) { continue; }
++        const Match m=it->second;
++        const auto & p=pack.rows().at(m.row).part.at(m.part);
++        const uintptr_t first=uintptr_t(r.pack_weight->data), src=uintptr_t(r.src);
++        if (!first || src<first || r.size!=p.stride || r.stride!=p.stride ||
++            (src-first)%p.stride || (src-first)/p.stride>=p.experts) { continue; }
++        const u32 e=u32((src-first)/p.stride);
++        if (r.carry_weight && (r.carry_weight!=r.pack_weight || r.carry_expert!=int32_t(e))) { continue; }
++        groups[{m.row,e}].users[m.part].push_back(i);
++    }
++    std::vector<Group *> active;
++    std::vector<DemandBatchItem> items;
++    for (auto & entry:groups) {
++        Group & group=entry.second;
++        auto & v=group.users;
++        if (v[0].empty() || v[1].empty() || v[2].empty()) { continue; }
++        Job & j=group.job;
++        if (!pack.plan(entry.first.first,entry.first.second,generation,slot,j)) { continue; }
++        active.push_back(&group);
++        items.push_back({{generation,file,j.row,j.offset,int32_t(j.expert),j.bytes},
++                         pack.file_size(),A,slot,false,1,0,1,1});
++    }
++    if (items.empty()) { return used; }
++    stats.attempted+=items.size();
++    adp.try_stage_host={};
++    adp.on_upload_slice=[&](size_t i,size_t off,size_t n,const u8 * data,bool pub,int32_t si) {
++        Group & g=*active.at(i);
++        if (g.published || !pub || off || si<0 || !pack.accept(g.job,generation,data,n)) {
++            pack.disable();
++            return;
++        }
++        const auto & row=pack.rows()[g.job.row];
++        for (size_t j=0; j<3; ++j) {
++            const auto & part=row.part[j];
++            for (size_t id:g.users[j]) {
++                publish(id,data+part.rel,si);
++                used[id]=1;
++            }
++            stats.useful+=part.stride;
++        }
++        stats.stored+=n;
++        ++stats.packed;
++        g.published=true;
++    };
++    const bool ok=run_demand_upload(engine,items,adp);
++    for (const Group * g:active) {
++        if (!g->published) { ++stats.rejected; stats.rejected_bytes+=g->job.bytes; pack.disable(); }
++    }
++    if (!ok) { pack.disable(); }
++    return used;
++}
++
++#ifdef CHONK_CPK4_RUNTIME
++struct Companion {
++    Pack pack;
++    Bindings bindings;
++    Stats stats;
++    std::unique_ptr<llama_file> direct;
++    u32 file=UINT32_MAX;
++#ifdef _WIN32
++    HANDLE handle=INVALID_HANDLE_VALUE;
++    ~Companion() { if (handle!=INVALID_HANDLE_VALUE) { CloseHandle(handle); } }
++#endif
++    template<class Reader, class Model>
++    void attach(Reader & r, const Model & model) noexcept {
++#if defined(_WIN32) || defined(__linux__)
++        const char * path=std::getenv("CHONK_EXPERT_PACK");
++        if (!path || !*path || !r.tier_engine_on || r.cfg.ioring || r.n_host_devices!=1 ||
++            r.fds.empty() || r.fds.size()>=UINT32_MAX) { return; }
++        try {
++            std::vector<Source> inputs;
++            for (const auto & m:model.get_mappings()) { inputs.push_back({m.path,m.size}); }
++            Live live;
++            for (size_t i=0; i<model.layers.size(); ++i) {
++                const auto & l=model.layers[i];
++                const ggml_tensor * w[3]={l.ffn_gate_exps,l.ffn_up_exps,l.ffn_down_exps};
++                for (u32 j=0; j<3; ++j) {
++                    if (w[j] && w[j]->data && w[j]->buffer && !w[j]->view_src &&
++                        ggml_is_contiguous(w[j]) && ggml_backend_buffer_is_host(w[j]->buffer)) {
++                        live.emplace(std::make_pair(u32(i),j),w[j]);
++                    }
++                }
++            }
++            check(pack.open(path,inputs,live));
++            bindings=bind_model(pack,model);
++            check(!bindings.empty());
++            direct=std::make_unique<llama_file>(path,"rb",true);
++            const size_t a=direct->read_alignment();
++            check(direct->has_direct_io() && direct->size()==pack.file_size() && compatible(a,a,a));
++            const auto g=geometry(pack.max_blob(),r.slot_size,256*M,32*M,r.cfg.n_threads,r.cfg.qd);
++            check(g.qd && g.slot>=r.align_max && g.slot%r.align_max==0);
++#ifdef _WIN32
++            handle=ReOpenFile((HANDLE)_get_osfhandle(direct->file_id()),GENERIC_READ,FILE_SHARE_READ,
++                              FILE_FLAG_NO_BUFFERING|FILE_FLAG_OVERLAPPED);
++            check(handle!=INVALID_HANDLE_VALUE);
++            const auto fd=handle;
++#else
++            const auto fd=direct->file_id();
++            check(fd>=0);
++#endif
++            file=u32(r.fds.size());
++            r.fds.push_back(fd);
++            r.iocp.single_attempt_file=file;
++            r.align_max=(std::max)(r.align_max,A);
++            r.slot_size=g.slot;
++            r.n_slots=int32_t(g.slots);
++            r.cfg.qd=int32_t(g.qd);
++        } catch (...) {
++            pack=Pack{};
++            bindings.clear();
++            direct.reset();
++            LLAMA_LOG_WARN("[chonk] CPK4 unavailable or invalid, using GGUF\n");
++        }
++#else
++        (void)r;
++        (void)model;
++#endif
++    }
++
++    template<class Reader, class Stage, class Ranges>
++    std::vector<u8> upload(Reader & r, ggml_backend_t backend, Stage & st, const Ranges & ranges,
++                           HostTier * carry, u64 gen) {
++        DemandUploadAdapter adp{};
++        std::vector<bool> leased(st.slots.size(),false);
++        bind_stage_demand_adapter(adp,st,leased,[&](auto & s) {
++            if (!s.busy) { return; }
++            if (s.event) { ggml_backend_event_synchronize(s.event); }
++            else { ggml_backend_synchronize(backend); }
++            s.busy=false;
++        });
++        bind_iocp_demand_adapter<NvmeIocp,NvmeSubmitStatus,NvmeDemandCompletion>(adp,r.iocp);
++        const Stats before=stats;
++        auto used=dispatch(pack,bindings,file,r.slot_size,gen,ranges,r.demand_engine,adp,stats,
++            [&](size_t id,const u8 * ptr,int32_t si) {
++                const auto & rg=ranges[id];
++                auto & slot=st.slots[size_t(si)];
++                if (carry && rg.carry_weight && rg.carry_expert>=0) {
++                    u8 * dst=nullptr;
++                    const int32_t handle_id=carry->stage(rg.carry_weight,rg.carry_expert,rg.size,dst);
++                    if (handle_id>=0) {
++                        if (dst) { std::memcpy(dst,ptr,rg.size); }
++                        carry->complete(handle_id,dst!=nullptr);
++                    }
++                }
++                ggml_backend_tensor_set_async(backend,rg.dst,ptr,rg.offs,rg.size);
++                mark_direct_slices(rg.sources,rg.stride,0,rg.size);
++                if (slot.event) { ggml_backend_event_record(slot.event,backend); }
++                slot.busy=true;
++            });
++        r.reads+=stats.packed-before.packed;
++        r.bytes+=stats.useful-before.useful;
++        r.failed_reads+=stats.rejected-before.rejected;
++        r.failed_bytes+=stats.rejected_bytes-before.rejected_bytes;
++        r.wasted_bytes+=(stats.stored-before.stored)-(stats.useful-before.useful);
++        if (!pack.ready()) {
++            r.drain(carry);
++            LLAMA_LOG_WARN("[chonk] CPK4 read or validation failed, using GGUF\n");
++        }
++        return used;
++    }
++};
++#endif
++
++}
 diff --git a/src/chonk/expert-set.cpp b/src/chonk/expert-set.cpp
 new file mode 100644
 index 0000000000000000000000000000000000000000..49ff0e300283bd8a8f03013f4a805e84345e2052
@@ -57664,10 +58281,10 @@ index 0000000000000000000000000000000000000000..fe0dd6494a919c26cfb38a00c19c2413
 +} // namespace chonk
 diff --git a/src/chonk/nvme-direct.cpp b/src/chonk/nvme-direct.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..389836aaaf783b96b85d23343127ab32277382eb
+index 0000000000000000000000000000000000000000..7b145fdb6ead749c8ef679237681051e649bcd31
 --- /dev/null
 +++ b/src/chonk/nvme-direct.cpp
-@@ -0,0 +1,1736 @@
+@@ -0,0 +1,1741 @@
 +#include "nvme-direct.h"
 +#include "prefetch-credit.h"
 +#include <cwchar>
@@ -57952,6 +58569,7 @@ index 0000000000000000000000000000000000000000..389836aaaf783b96b85d23343127ab32
 +    bool       direct    = false;
 +    bool       is_async  = false;
 +    bool       one_shot  = false;
++    bool       once      = false;
 +    bool       is_demand = false;
 +    bool       cancelled = false;
 +    bool       active    = false;
@@ -57972,7 +58590,7 @@ index 0000000000000000000000000000000000000000..389836aaaf783b96b85d23343127ab32
 +        return true;
 +    }
 +    bool read_ok = res && n > 0u;
-+    if (read_ok && total < op->n_need) {
++    if (read_ok && !op->once && total < op->n_need) {
 +        const size_t at = total & ~(op->align - 1u);
 +        if (at > op->n_done && op->file_idx < bound_fds.size() && op->size > at) {
 +            op->n_done        = at;
@@ -58431,6 +59049,7 @@ index 0000000000000000000000000000000000000000..389836aaaf783b96b85d23343127ab32
 +    op->direct    = true;
 +    op->is_async  = true;
 +    op->one_shot  = one_shot;
++    op->once      = false;
 +    op->is_demand = false;
 +    op->cancelled = false;
 +    op->active    = submit_read(bound_fds_[file_idx], op->buf, op->offs, op->size, &op->ov);
@@ -58572,6 +59191,8 @@ index 0000000000000000000000000000000000000000..389836aaaf783b96b85d23343127ab32
 +    op->tag       = tag;
 +    op->direct    = true;
 +    op->is_async  = false;
++    op->one_shot  = false;
++    op->once      = file_idx == single_attempt_file;
 +    op->is_demand = true;
 +    op->cancelled = false;
 +    op->ov        = {};
@@ -58690,6 +59311,7 @@ index 0000000000000000000000000000000000000000..389836aaaf783b96b85d23343127ab32
 +        size_t    n_need   = 0;
 +        size_t    align    = 4096;
 +        uint64_t  tag      = 0;
++        bool      once     = false;
 +    };
 +
 +    struct Slot {
@@ -58736,7 +59358,7 @@ index 0000000000000000000000000000000000000000..389836aaaf783b96b85d23343127ab32
 +                ok = true;
 +                while (done < job.n_need) {
 +                    const ssize_t n = pread(fds[job.file_idx], job.buf + done, job.size - done, (off_t) (job.offs + done));
-+                    if (n < 0 && errno == EINTR) {
++                    if (!job.once && n < 0 && errno == EINTR) {
 +                        continue;
 +                    }
 +                    if (n <= 0) {
@@ -58744,7 +59366,7 @@ index 0000000000000000000000000000000000000000..389836aaaf783b96b85d23343127ab32
 +                        break;
 +                    }
 +                    total_read = done + size_t(n);
-+                    if (total_read >= job.n_need) {
++                    if (job.once || total_read >= job.n_need) {
 +                        break;
 +                    }
 +                    const size_t next = total_read & ~(job.align - 1u);
@@ -58960,7 +59582,7 @@ index 0000000000000000000000000000000000000000..389836aaaf783b96b85d23343127ab32
 +    }
 +    posix_demand_->slots[size_t(free_id)].active    = true;
 +    posix_demand_->slots[size_t(free_id)].cancelled = false;
-+    posix_demand_->pending.push_back({ free_id, file_idx, aligned_buf, offs, size, n_need, align, tag });
++    posix_demand_->pending.push_back({ free_id, file_idx, aligned_buf, offs, size, n_need, align, tag, file_idx == single_attempt_file });
 +    ++in_flight_;
 +    op_id_out = free_id;
 +    posix_demand_->cv_work.notify_one();
@@ -59406,10 +60028,10 @@ index 0000000000000000000000000000000000000000..389836aaaf783b96b85d23343127ab32
 +} // namespace chonk
 diff --git a/src/chonk/nvme-direct.h b/src/chonk/nvme-direct.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..0e919683f2d16a99f2a6b35870fdf700f4b09e36
+index 0000000000000000000000000000000000000000..aa99bfbb1c8b27aa82ca80dc4a9f5fb0de993dc1
 --- /dev/null
 +++ b/src/chonk/nvme-direct.h
-@@ -0,0 +1,235 @@
+@@ -0,0 +1,236 @@
 +#pragma once
 +
 +// Direct I/O reads of experts from the model files, without the page cache: settings, merging of close ranges, one read.
@@ -59532,6 +60154,7 @@ index 0000000000000000000000000000000000000000..0e919683f2d16a99f2a6b35870fdf700
 +// Windows: many reads in flight from one thread, which gets them in the order they finish. On other systems init() fails.
 +class NvmeIocp {
 +public:
++    size_t single_attempt_file = SIZE_MAX;
 +    struct OpDesc;
 +
 +    NvmeIocp();
@@ -75066,7 +75689,7 @@ index ec15ae71fdd48c032b1af6df839625ab744e17ca..bc136b3730c4e5dd2680755370298650
      void create_tensor_gate_up_exps(llama_layer & layer, int bid, int64_t n_embd_,
                  int64_t n_ff_, int64_t n_expert_, int flags);
 diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
-index 20d6ce0138196af4979722c293c39ed9884daa0a..784c3a2494b32ab5bd645b60eb53bf1223c3aff9 100644
+index 20d6ce0138196af4979722c293c39ed9884daa0a..44fd9753f6c86d3138dd49bbffea454ab765bc7d 100644
 --- a/src/llama-moe-cache.cpp
 +++ b/src/llama-moe-cache.cpp
 @@ -1,35 +1,81 @@
@@ -75151,7 +75774,7 @@ index 20d6ce0138196af4979722c293c39ed9884daa0a..784c3a2494b32ab5bd645b60eb53bf12
  #include <unistd.h>
  #elif defined(__APPLE__)
  #include <fcntl.h>
-@@ -44,323 +90,40 @@
+@@ -44,323 +90,44 @@
  #include <io.h>
  #endif
  
@@ -75381,11 +76004,14 @@ index 20d6ce0138196af4979722c293c39ed9884daa0a..784c3a2494b32ab5bd645b60eb53bf12
 -        if (uniq.size() > (size_t) n_slots) {
 -            return false;
 -        }
--
--        int32_t * slots = slot_map[il];
 +#if defined(__x86_64__) || defined(_M_X64)
 +#include <immintrin.h>
 +#endif
+ 
+-        int32_t * slots = slot_map[il];
++#define CHONK_CPK4_RUNTIME
++#include "chonk/expert-pack.h"
++#undef CHONK_CPK4_RUNTIME
  
 -        // update the CRF of all selected experts and promote hits before choosing victims for misses
 -        misses.clear();
@@ -75499,7 +76125,7 @@ index 20d6ce0138196af4979722c293c39ed9884daa0a..784c3a2494b32ab5bd645b60eb53bf12
              }
          }
      }
-@@ -407,6 +170,30 @@ static bool llama_moe_cache_is_cpu_weight(const ggml_tensor * t) {
+@@ -407,6 +174,30 @@ static bool llama_moe_cache_is_cpu_weight(const ggml_tensor * t) {
      return (dev == nullptr || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) && !llama_moe_cache_is_cpu_extra_buft(buft);
  }
  
@@ -75530,7 +76156,7 @@ index 20d6ce0138196af4979722c293c39ed9884daa0a..784c3a2494b32ab5bd645b60eb53bf12
  // the scheduler only reads host weights, so the experts of other CPU buffers can only be read from the cache
  static bool llama_moe_cache_needs_cache(const ggml_tensor * t) {
      return t != nullptr && llama_moe_cache_is_cpu_weight(t) && !ggml_backend_buffer_is_host(t->buffer);
-@@ -522,7 +309,11 @@ static size_t llama_moe_cache_mem_available() {
+@@ -522,7 +313,11 @@ static size_t llama_moe_cache_mem_available() {
  #elif defined(_WIN32)
      MEMORYSTATUSEX st;
      st.dwLength = sizeof(st);
@@ -75543,7 +76169,7 @@ index 20d6ce0138196af4979722c293c39ed9884daa0a..784c3a2494b32ab5bd645b60eb53bf12
  #else
      return 0;
  #endif
-@@ -532,76 +323,104 @@ static size_t llama_moe_cache_mem_available() {
+@@ -532,76 +327,106 @@ static size_t llama_moe_cache_mem_available() {
  // when the model does not fit in RAM, an upload from mmap reads the missing pages one fault at a time, and faults from more threads wait on the page cache lock of the file
  struct moe_cache_reader {
      struct range {
@@ -75559,6 +76185,7 @@ index 20d6ce0138196af4979722c293c39ed9884daa0a..784c3a2494b32ab5bd645b60eb53bf12
 +        int32_t             carry_expert = -1;
 +        chonk::FillSource * sources = nullptr;
 +        size_t              stride = 0;
++        const ggml_tensor * pack_weight = nullptr;
      };
  
 -    static constexpr int32_t n_threads = 8;
@@ -75570,9 +76197,10 @@ index 20d6ce0138196af4979722c293c39ed9884daa0a..784c3a2494b32ab5bd645b60eb53bf12
 -#else
 -    using native_file = int;
 -#endif
-+    const chonk::NvmeConfig cfg = chonk::NvmeConfig::from_env();
-+    const size_t  slot_size = cfg.slot_size();
-+    const int32_t n_slots   = cfg.n_slots();
++    chonk::cpk4::Companion companion;
++    chonk::NvmeConfig cfg = chonk::NvmeConfig::from_env();
++    size_t  slot_size = cfg.slot_size();
++    int32_t n_slots   = cfg.n_slots();
  
      struct file {
          const uint8_t * addr;
@@ -75677,7 +76305,7 @@ index 20d6ce0138196af4979722c293c39ed9884daa0a..784c3a2494b32ab5bd645b60eb53bf12
          for (const auto & m : model.get_mappings()) {
  #if defined(__APPLE__)
              // no O_DIRECT: F_NOCACHE skips the page cache, the reads stay page aligned
-@@ -628,6 +447,7 @@ struct moe_cache_reader {
+@@ -628,11 +453,13 @@ struct moe_cache_reader {
  #endif
              align_max = std::max(align_max, align);
              files.push_back({ (const uint8_t *) m.addr, m.size, align, std::move(f), fd });
@@ -75685,7 +76313,13 @@ index 20d6ce0138196af4979722c293c39ed9884daa0a..784c3a2494b32ab5bd645b60eb53bf12
          }
          if (files.empty()) {
              LLAMA_LOG_WARN("%s: the experts are not mmap'd from the model files, direct I/O is not used\n", __func__);
-@@ -644,7 +464,16 @@ struct moe_cache_reader {
+             return;
+         }
++        companion.attach(*this, model);
+         for (ggml_backend_t backend : backends) {
+             ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+             ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev);
+@@ -644,7 +471,16 @@ struct moe_cache_reader {
                  pad  = align_max;
              }
  #endif
@@ -75703,7 +76337,7 @@ index 20d6ce0138196af4979722c293c39ed9884daa0a..784c3a2494b32ab5bd645b60eb53bf12
              uint8_t * base = buf ? (uint8_t *) ggml_backend_buffer_get_base(buf.get()) : nullptr;
              if (base != nullptr && pad > 0) {
                  base = (uint8_t *) GGML_PAD((uintptr_t) base, align_max);
-@@ -655,23 +484,240 @@ struct moe_cache_reader {
+@@ -655,23 +491,240 @@ struct moe_cache_reader {
              }
              stage & st = stages[backend];
              st.buf = std::move(buf);
@@ -75948,7 +76582,7 @@ index 20d6ce0138196af4979722c293c39ed9884daa0a..784c3a2494b32ab5bd645b60eb53bf12
          {
              std::lock_guard<std::mutex> lock(mutex);
              stop = true;
-@@ -707,53 +753,8 @@ struct moe_cache_reader {
+@@ -707,53 +760,8 @@ struct moe_cache_reader {
          return nullptr;
      }
  
@@ -76003,7 +76637,7 @@ index 20d6ce0138196af4979722c293c39ed9884daa0a..784c3a2494b32ab5bd645b60eb53bf12
          std::unique_lock<std::mutex> lock(mutex);
          for (;;) {
              cv_work.wait(lock, [this] { return stop || n_taken < n_ready; });
-@@ -763,15 +764,88 @@ struct moe_cache_reader {
+@@ -763,15 +771,104 @@ struct moe_cache_reader {
              const size_t i = n_taken++;
              const piece p = pieces[i];
              lock.unlock();
@@ -76018,12 +76652,28 @@ index 20d6ce0138196af4979722c293c39ed9884daa0a..784c3a2494b32ab5bd645b60eb53bf12
 +    void upload_demand_engine(ggml_backend_t backend, stage & st, const std::vector<range> & ranges,
 +            chonk::HostTier * carry, chonk::PhaseLedger * ledger) {
 +        const int64_t t_start = ggml_time_us();
++        std::vector<uint8_t> packed;
++        if (companion.pack.ready() && ledger && ledger->snapshot().active_phase == chonk::PhaseKind::decode) {
++            const auto st_cpk = demand_engine.stats();
++            try {
++                packed = companion.upload(*this, backend, st, ranges, carry, demand_generation++);
++            } catch (...) {
++                companion.pack.disable();
++                drain(carry);
++                demand_engine_ready = false;
++                ok = false;
++                if (backend) { ggml_backend_synchronize(backend); }
++                throw;
++            }
++            chonk::record_demand_ledger_delta(ledger, demand_engine, st_cpk);
++        }
 +        const auto st0 = demand_engine.stats();
 +        const uint64_t batch_gen = demand_generation++;
 +        std::vector<chonk::DemandBatchItem> items;
 +        std::vector<size_t> item_to_range;
 +        const range * joined = nullptr;
 +        for (size_t ir = 0; ir < ranges.size(); ++ir) {
++            if (!packed.empty() && packed[ir]) { continue; }
 +            const range & r = ranges[ir];
 +            if (!joined && prediction.match(r)) { joined = &r; continue; }
 +            const file * f = find(r.src, r.size);
@@ -76083,7 +76733,7 @@ index 20d6ce0138196af4979722c293c39ed9884daa0a..784c3a2494b32ab5bd645b60eb53bf12
 +        wasted_bytes += size_t(st1.wasted_bytes - st0.wasted_bytes);
 +        if (demand_engine.disabled() || demand_engine.available_descriptors() == 0u) { demand_engine_ready = false; }
 +        chonk::record_demand_ledger_delta(ledger, demand_engine, st0);
-+        read_us += items.empty() ? 0 : ggml_time_us() - t_start;
++        read_us += items.empty() && packed.empty() ? 0 : ggml_time_us() - t_start;
 +    }
 +
      // the ranges outside of the mappings with direct I/O are uploaded from their source
@@ -76094,7 +76744,7 @@ index 20d6ce0138196af4979722c293c39ed9884daa0a..784c3a2494b32ab5bd645b60eb53bf12
          const auto it = stages.find(backend);
          if (!ok || it == stages.end()) {
              for (const range & r : ranges) {
-@@ -780,24 +854,188 @@ struct moe_cache_reader {
+@@ -780,24 +877,188 @@ struct moe_cache_reader {
              return;
          }
          stage & st = it->second;
@@ -76293,7 +76943,7 @@ index 20d6ce0138196af4979722c293c39ed9884daa0a..784c3a2494b32ab5bd645b60eb53bf12
          }
          {
              std::lock_guard<std::mutex> lock(mutex);
-@@ -806,19 +1044,15 @@ struct moe_cache_reader {
+@@ -806,19 +1067,15 @@ struct moe_cache_reader {
              n_taken = 0;
          }
  
@@ -76319,7 +76969,7 @@ index 20d6ce0138196af4979722c293c39ed9884daa0a..784c3a2494b32ab5bd645b60eb53bf12
                  pieces[n_disp].buf = s.data;
                  {
                      std::lock_guard<std::mutex> lock(mutex);
-@@ -832,24 +1066,16 @@ struct moe_cache_reader {
+@@ -832,24 +1089,16 @@ struct moe_cache_reader {
                  std::unique_lock<std::mutex> lock(mutex);
                  cv_done.wait(lock, [&] { return state[i] != 0; });
                  if (state[i] == 2 && ok) {
@@ -76350,7 +77000,7 @@ index 20d6ce0138196af4979722c293c39ed9884daa0a..784c3a2494b32ab5bd645b60eb53bf12
      }
  };
  
-@@ -860,6 +1086,7 @@ struct moe_cache_pins {
+@@ -860,6 +1109,7 @@ struct moe_cache_pins {
          size_t size;
          size_t refs;
          void (*unpin)(void *);
@@ -76358,7 +77008,7 @@ index 20d6ce0138196af4979722c293c39ed9884daa0a..784c3a2494b32ab5bd645b60eb53bf12
      };
  
      struct table_t {
-@@ -873,14 +1100,41 @@ struct moe_cache_pins {
+@@ -873,14 +1123,41 @@ struct moe_cache_pins {
          return t;
      }
  
@@ -76400,7 +77050,7 @@ index 20d6ce0138196af4979722c293c39ed9884daa0a..784c3a2494b32ab5bd645b60eb53bf12
          if (handles.empty()) {
              return;
          }
-@@ -890,7 +1144,9 @@ struct moe_cache_pins {
+@@ -890,7 +1167,9 @@ struct moe_cache_pins {
              const auto it = t.entries.find(key);
              if (it != t.entries.end() && --it->second.refs == 0) {
                  it->second.unpin(key.second);
@@ -76410,7 +77060,7 @@ index 20d6ce0138196af4979722c293c39ed9884daa0a..784c3a2494b32ab5bd645b60eb53bf12
                  t.entries.erase(it);
              }
          }
-@@ -904,117 +1160,568 @@ struct moe_cache_pins {
+@@ -904,117 +1183,568 @@ struct moe_cache_pins {
          return ptrs.empty();
      }
  
@@ -77055,7 +77705,7 @@ index 20d6ce0138196af4979722c293c39ed9884daa0a..784c3a2494b32ab5bd645b60eb53bf12
  
          // size of the experts that the banks hold, without allocations: of those that a load would hold (see borrow)
          size_t n_bytes = 0;
-@@ -1048,7 +1755,9 @@ struct llama_moe_cache::impl {
+@@ -1048,7 +1778,9 @@ struct llama_moe_cache::impl {
          size_t host_bytes = 0;
          int32_t n_slots = 0;
          moe_cache_lru lru;
@@ -77065,7 +77715,7 @@ index 20d6ce0138196af4979722c293c39ed9884daa0a..784c3a2494b32ab5bd645b60eb53bf12
  
          // the state of the cache on the device, for the lookups within the graph (see build_lookup and ggml_internal_cache_assign)
          // a graph looks up all the layers of the group on one side: the host (lru and the slot maps) or the device
-@@ -1057,28 +1766,80 @@ struct llama_moe_cache::impl {
+@@ -1057,28 +1789,80 @@ struct llama_moe_cache::impl {
              ggml_context_ptr ctx;
              ggml_backend_buffer_ptr buf;
              ggml_tensor * map      = nullptr; // I32 [n_expert, n_layer]
@@ -77150,7 +77800,7 @@ index 20d6ce0138196af4979722c293c39ed9884daa0a..784c3a2494b32ab5bd645b60eb53bf12
          std::vector<ggml_tensor *> experts; // host expert tensors, in the order of the banks
          std::vector<std::array<std::vector<float>, LLAMA_MOE_CACHE_SCALE_COUNT>> scales;
      };
-@@ -1091,1952 +1852,8731 @@ struct llama_moe_cache::impl {
+@@ -1091,1952 +1875,8744 @@ struct llama_moe_cache::impl {
          llama_moe_cache_scales scales;
      };
  
@@ -78498,7 +79148,24 @@ index 20d6ce0138196af4979722c293c39ed9884daa0a..784c3a2494b32ab5bd645b60eb53bf12
 -            group & g = groups[ig];
 -            if (g.n_slots == 0) {
 -                continue;
--            }
++    // the bytes of the experts, for the copies made by the host
++    struct store_io final : public chonk::ExpertIo {
++        explicit store_io(impl & c) : c(c) {}
++        mutable bool pack_row = false;
++
++        std::vector<chonk::ExpertSource> sources(int32_t row) const override {
++            const layer & l = c.layers[row];
++            const group & g = c.groups[l.ig];
++            std::vector<chonk::ExpertSource> res(l.experts.size());
++            for (size_t ip = 0; ip < res.size(); ++ip) {
++                res[ip].weight = l.experts[ip];
++                res[ip].bank   = ip < g.banks.size() ? g.banks[ip] : nullptr; // a borrowed group has banks during a graph only
++                for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT && ip < g.scale_banks.size(); ++k) {
++                    if (g.scale_banks[ip][k] != nullptr) {
++                        res[ip].scales[k] = { l.scales[ip][k].data(), g.scale_banks[ip][k], g.scale_rows[ip][k] };
++                    }
++                }
+             }
 -            ggml_context * ctx = devices[g.id].ctx.get();
 -            for (size_t ip = 0; ip < g.ref.size(); ++ip) {
 -                const ggml_tensor * t = g.ref[ip];
@@ -78511,20 +79178,12 @@ index 20d6ce0138196af4979722c293c39ed9884daa0a..784c3a2494b32ab5bd645b60eb53bf12
 -                    if (g.scale_rows[ip][k] > 0) {
 -                        scale_banks[k] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, g.scale_rows[ip][k], g.n_slots + n_zero + 1);
 -                        ggml_format_name(scale_banks[k], "moe_cache.%zu.%s.%s", ig, t->name, k == LLAMA_MOE_CACHE_SCALE_WEIGHT ? "scale" : "input_scale");
-+    // the bytes of the experts, for the copies made by the host
-+    struct store_io final : public chonk::ExpertIo {
-+        explicit store_io(impl & c) : c(c) {}
-+
-+        std::vector<chonk::ExpertSource> sources(int32_t row) const override {
-+            const layer & l = c.layers[row];
-+            const group & g = c.groups[l.ig];
-+            std::vector<chonk::ExpertSource> res(l.experts.size());
-+            for (size_t ip = 0; ip < res.size(); ++ip) {
-+                res[ip].weight = l.experts[ip];
-+                res[ip].bank   = ip < g.banks.size() ? g.banks[ip] : nullptr; // a borrowed group has banks during a graph only
-+                for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT && ip < g.scale_banks.size(); ++k) {
-+                    if (g.scale_banks[ip][k] != nullptr) {
-+                        res[ip].scales[k] = { l.scales[ip][k].data(), g.scale_banks[ip][k], g.scale_rows[ip][k] };
++            pack_row = c.reader && c.reader->companion.pack.ready() && res.size() == 3;
++            if (pack_row) {
++                for (const auto & src : res) {
++                    if (!src.weight || !src.bank || pinned(src.weight)) { pack_row = false; break; }
++                    for (const auto & scale : src.scales) {
++                        if (scale.bank) { pack_row = false; }
                      }
                  }
 -                g.scale_banks.push_back(scale_banks);
@@ -78592,7 +79251,7 @@ index 20d6ce0138196af4979722c293c39ed9884daa0a..784c3a2494b32ab5bd645b60eb53bf12
 +                            }
 +                            ggml_backend_tensor_set_async(backend, bank, ptr, offs + k * stride, stride);
 +                        } else {
-+                            c.uploads.push_back({ bank, offs + k * stride, (const uint8_t *) w->data + w_offs + k * stride, stride, w, e, sources ? sources + k : nullptr, stride });
++                            c.uploads.push_back({ bank, offs + k * stride, (const uint8_t *) w->data + w_offs + k * stride, stride, w, e, sources ? sources + k : nullptr, stride, pack_row ? w : nullptr });
                          }
 -                        const int64_t rows = g.scale_rows[ip][k];
 -                        bound[k] = rows == 1 ? ggml_view_1d(ctx, scale_bank, g.n_slots + n_zero, 0) :
@@ -78614,7 +79273,7 @@ index 20d6ce0138196af4979722c293c39ed9884daa0a..784c3a2494b32ab5bd645b60eb53bf12
 -                    ggml_format_name(l.cpu_map, "moe_cache.cpu_map-%d", il);
 -                    buf_host_size += GGML_PAD(ggml_nbytes(l.cpu_map), alignment_host);
 +                } else {
-+                    c.uploads.push_back({ bank, offs, (const uint8_t *) w->data + w_offs, size, nullptr, -1, sources, w->nb[2] });
++                    c.uploads.push_back({ bank, offs, (const uint8_t *) w->data + w_offs, size, nullptr, -1, sources, w->nb[2], pack_row && !bulk ? w : nullptr });
                  }
 +            } else {
 +                ggml_backend_tensor_set_async(backend, bank, (const uint8_t *) w->data + w_offs, offs, size);
@@ -80183,7 +80842,7 @@ index 20d6ce0138196af4979722c293c39ed9884daa0a..784c3a2494b32ab5bd645b60eb53bf12
 -        ggml_backend_synchronize(devices[g.id].backend);
 -
 -        moe_cache_lru & lru = g.lru;
- 
+-
 -        std::vector<int32_t> map(ggml_nelements(g.dev.map));
 -        std::vector<int32_t> lists(ggml_nelements(g.dev.lru));
 -        int64_t counts[2];
@@ -80193,7 +80852,7 @@ index 20d6ce0138196af4979722c293c39ed9884daa0a..784c3a2494b32ab5bd645b60eb53bf12
 -        ggml_backend_tensor_get(g.dev.last_use, lru.last_use.data(), 0, ggml_nbytes(g.dev.last_use));
 -        ggml_backend_tensor_get(g.dev.clock,    lru.clock.data(),    0, lru.clock.size()*sizeof(int64_t));
 -        ggml_backend_tensor_get(g.dev.clock,    counts,              lru.clock.size()*sizeof(int64_t), sizeof(counts));
--
+ 
 -        for (int32_t il : g.layers) {
 -            for (int32_t e = 0; e < lru.n_expert; ++e) {
 -                const int32_t s = map[lru.make_key(il, e)];
@@ -80363,8 +81022,7 @@ index 20d6ce0138196af4979722c293c39ed9884daa0a..784c3a2494b32ab5bd645b60eb53bf12
 -        g.dev.counts[1] = counts[1];
 -        g.dev.dev_newer = false;
 -    }
- 
--    // before a graph is computed, the side that looks up the layers of a group in it gets the state of the cache
++
 +        if (!no_alloc) {
 +            route_trace = chonk::RouteTrace::from_env();
 +        }
@@ -80746,7 +81404,10 @@ index 20d6ce0138196af4979722c293c39ed9884daa0a..784c3a2494b32ab5bd645b60eb53bf12
 +                const auto rcfg = chonk::NvmeConfig::from_env();
 +                size_t n_hb = 0;
 +                for (const device & d : devices) { n_hb += d.host_bytes > 0 ? 1 : 0; }
-+                reader_preflight = chonk::host_res_reserve_exact(chonk::PoolKind::ReaderStaging, n_hb * size_t(rcfg.n_slots()) * rcfg.slot_size(), true);
++                const char * pack = std::getenv("CHONK_EXPERT_PACK");
++                const size_t ring = pack && *pack && chonk::tier_engine_enabled() && n_hb == 1 && !rcfg.ioring
++                    ? 256 * chonk::cpk4::M : size_t(rcfg.n_slots()) * rcfg.slot_size();
++                reader_preflight = chonk::host_res_reserve_exact(chonk::PoolKind::ReaderStaging, n_hb * ring, true);
 +            }
 +
 +            if (effective_host_tier_mib != 0) {
@@ -82739,8 +83400,8 @@ index 20d6ce0138196af4979722c293c39ed9884daa0a..784c3a2494b32ab5bd645b60eb53bf12
 +        std::copy(std::begin(counts), std::end(counts), g.dev.counts);
 +        g.dev.dev_newer = false;
 +    }
-+
-+    // before a graph is computed, the side that looks up the layers of a group in it gets the state of the cache
+ 
+     // before a graph is computed, the side that looks up the layers of a group in it gets the state of the cache
      struct input : public llm_graph_input_i {
          input(impl * cache, int32_t ig, bool in_graph) : cache(cache), ig(ig), in_graph(in_graph) {}
  
@@ -83080,7 +83741,7 @@ index 20d6ce0138196af4979722c293c39ed9884daa0a..784c3a2494b32ab5bd645b60eb53bf12
 +                g.lru.hopt_hints = exact ? &g.hopt_hints : nullptr;
 +            }
 +            if (reader && shadow_pf.issue && reader->prediction.begin(*reader, phase_ledger.snapshot(), visit, pil,
-+                    exact && n_tokens == 1 && reader->stages.count(backend), ggml_time_us())) {
++                    exact && n_tokens == 1 && !reader->companion.pack.ready() && reader->stages.count(backend), ggml_time_us())) {
 +                shadow_pf.last_pred_pil = -1;
 +                shadow_pf.last_pred_experts.clear();
 +            }
@@ -87464,7 +88125,7 @@ index 20d6ce0138196af4979722c293c39ed9884daa0a..784c3a2494b32ab5bd645b60eb53bf12
      const int32_t il = layer.il;
      ggml_context * ctx0 = g.ctx0;
  
-@@ -3049,14 +10589,24 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+@@ -3049,14 +10625,24 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
              throw std::runtime_error(format("layer %d: experts not in host memory need the MoE cache: a ubatch of at most %d tokens, a cache that holds its experts and a device that runs the lookup",
                  il, (int) impl::max_batch));
          }
@@ -87490,7 +88151,7 @@ index 20d6ce0138196af4979722c293c39ed9884daa0a..784c3a2494b32ab5bd645b60eb53bf12
          input->spare = impl::host_threads_spare(g.cparams, g.ubatch.n_tokens);
          g.res->add_input(std::move(input));
      }
-@@ -3067,9 +10617,36 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+@@ -3067,9 +10653,36 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
          cpu_part = cpu_part && !(w != nullptr && g.hdmd != nullptr && g.hdmd->rot.count(w) > 0);
      }
  
@@ -87528,7 +88189,7 @@ index 20d6ce0138196af4979722c293c39ed9884daa0a..784c3a2494b32ab5bd645b60eb53bf12
          return skip();
      }
      for (ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
-@@ -3096,35 +10673,125 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+@@ -3096,35 +10709,125 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
          ids = ggml_cont(ctx0, ids);
      }
  
@@ -87658,7 +88319,7 @@ index 20d6ce0138196af4979722c293c39ed9884daa0a..784c3a2494b32ab5bd645b60eb53bf12
  
          ggml_tensor * book = pimpl->build_book(ctx0, pimpl->groups[ig], key_il, assign);
          ggml_backend_sched_set_tensor_backend(g.sched, book, pimpl->backend(il));
-@@ -3134,24 +10801,28 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+@@ -3134,24 +10837,28 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
              return ggml_view_2d(ctx0, lookup, selected_experts->ne[0], selected_experts->ne[1], selected_experts->ne[0]*sizeof(int32_t), k*lookup->nb[1]);
          };
  
@@ -87694,7 +88355,7 @@ index 20d6ce0138196af4979722c293c39ed9884daa0a..784c3a2494b32ab5bd645b60eb53bf12
      ids = ggml_reshape_1d(ctx0, ids, ggml_nelements(ids));
  
      // the slot map is a host weight, so the scheduler starts a new split here and copies it with the copy callback
-@@ -3160,6 +10831,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+@@ -3160,6 +10867,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
      if (!ggml_backend_supports_op(pimpl->backend(il), slots)) {
          return skip();
      }
@@ -87702,7 +88363,7 @@ index 20d6ce0138196af4979722c293c39ed9884daa0a..784c3a2494b32ab5bd645b60eb53bf12
      ggml_backend_sched_set_tensor_backend(g.sched, slots, pimpl->backend(il));
      g.cb(slots, "ffn_moe_slots", il);
  
-@@ -3181,29 +10853,70 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+@@ -3181,29 +10889,70 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
          cpu_ids = ggml_reshape_2d(ctx0, cpu_ids, selected_experts->ne[0], selected_experts->ne[1]);
      }
  
@@ -87784,7 +88445,7 @@ index 20d6ce0138196af4979722c293c39ed9884daa0a..784c3a2494b32ab5bd645b60eb53bf12
          }
      }
  
-@@ -3211,10 +10924,31 @@ ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const
+@@ -3211,10 +10960,31 @@ ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const
      if (lookup.slots_miss != nullptr) {
          // the cached experts first, so that they are computed while the missing ones are copied, each pass gives zero for the other experts
          ggml_build_forward_expand(g.gf, experts);
@@ -87817,7 +88478,7 @@ index 20d6ce0138196af4979722c293c39ed9884daa0a..784c3a2494b32ab5bd645b60eb53bf12
          experts = pimpl->build_host_add(g.ctx0, experts, ticket, lookup.host_ids, sel, input);
          ggml_backend_sched_set_tensor_backend(g.sched, experts, pimpl->backend(lookup.il));
          g.cb(experts, "ffn_moe_down_merged", lookup.il);
-@@ -3247,19 +10981,83 @@ int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor
+@@ -3247,19 +11017,83 @@ int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor
      return pimpl->copy_experts(backend, w, dst, e, last);
  }
  
@@ -87906,7 +88567,7 @@ index 20d6ce0138196af4979722c293c39ed9884daa0a..784c3a2494b32ab5bd645b60eb53bf12
  }
  
  void llama_moe_cache::warmup() {
-@@ -3270,11 +11068,35 @@ uint32_t llama_moe_cache::borrow_n_tokens() const {
+@@ -3270,11 +11104,35 @@ uint32_t llama_moe_cache::borrow_n_tokens() const {
      return pimpl->borrow_n_tokens;
  }
  
@@ -87943,7 +88604,7 @@ index 20d6ce0138196af4979722c293c39ed9884daa0a..784c3a2494b32ab5bd645b60eb53bf12
      while (n_tokens > 0 && impl::offloads(dev, model.hparams.n_expert_used_max(), n_tokens)) {
          n_tokens--;
      }
-@@ -3285,8 +11107,14 @@ std::vector<ggml_backend_t> llama_moe_cache::borrow_backends() const {
+@@ -3285,8 +11143,14 @@ std::vector<ggml_backend_t> llama_moe_cache::borrow_backends() const {
      return pimpl->borrow_backends();
  }
  
@@ -87960,7 +88621,7 @@ index 20d6ce0138196af4979722c293c39ed9884daa0a..784c3a2494b32ab5bd645b60eb53bf12
  }
  
  size_t llama_moe_cache::borrow_size(ggml_backend_dev_t dev) const {
-@@ -3298,9 +11126,7 @@ bool llama_moe_cache::borrow_active() const {
+@@ -3298,9 +11162,7 @@ bool llama_moe_cache::borrow_active() const {
  }
  
  void llama_moe_cache::borrow_invalidate() {
@@ -87971,7 +88632,7 @@ index 20d6ce0138196af4979722c293c39ed9884daa0a..784c3a2494b32ab5bd645b60eb53bf12
  }
  
  void llama_moe_cache::build_borrow(const llm_graph_context & g, bool decoder) const {
-@@ -3322,6 +11148,46 @@ llama_test_moe_cache_borrow_info llama_moe_cache::borrow_info(ggml_backend_dev_t
+@@ -3322,6 +11184,46 @@ llama_test_moe_cache_borrow_info llama_moe_cache::borrow_info(ggml_backend_dev_t
      return res;
  }
  
@@ -88018,7 +88679,7 @@ index 20d6ce0138196af4979722c293c39ed9884daa0a..784c3a2494b32ab5bd645b60eb53bf12
  std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown() const {
      std::map<ggml_backend_buffer_type_t, size_t> res;
      for (const auto & d : pimpl->devices) {
-@@ -3340,6 +11206,16 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
+@@ -3340,6 +11242,16 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
              res[ggml_backend_buffer_get_type(st.buf.get())] += ggml_backend_buffer_get_size(st.buf.get());
          }
      }
@@ -88035,7 +88696,7 @@ index 20d6ce0138196af4979722c293c39ed9884daa0a..784c3a2494b32ab5bd645b60eb53bf12
      return res;
  }
  
-@@ -3350,3 +11226,11 @@ size_t llama_get_memory_available() {
+@@ -3350,3 +11262,11 @@ size_t llama_get_memory_available() {
  uint32_t llama_model_moe_cache_borrow_n_tokens(const llama_model * model, ggml_backend_dev_t dev) {
      return llama_moe_cache::borrow_n_tokens(*model, dev);
  }
@@ -91787,10 +92448,10 @@ index 0000000000000000000000000000000000000000..a4c9ebfea198e44c6b7357b1387a79e4
 +endif()
 diff --git a/tests/chonk/CMakeLists.txt b/tests/chonk/CMakeLists.txt
 new file mode 100644
-index 0000000000000000000000000000000000000000..d3d0d7d8139ae45c6e17cac4f57f4f035d000aad
+index 0000000000000000000000000000000000000000..0ae7ad502e6f23a66660aa587a474134bc5ce41b
 --- /dev/null
 +++ b/tests/chonk/CMakeLists.txt
-@@ -0,0 +1,435 @@
+@@ -0,0 +1,444 @@
 +# All chonk tests. tests/CMakeLists.txt only has the add_subdirectory line, so a lane of v3.0 adds its tests in a new
 +# file here, 2a.cmake to 2e.cmake and 3a.cmake, and changes nothing else.
 +# The functions llama_build, llama_test and llama_build_and_test come from ../CMakeLists.txt.
@@ -91952,6 +92613,15 @@ index 0000000000000000000000000000000000000000..d3d0d7d8139ae45c6e17cac4f57f4f03
 +# Wave A2: footprint-aware DraftPolicy unit tests (CPU only, clock-free)
 +llama_build_and_test(test-chonk-aeons-budget.cpp LABEL main LINK ggml)
 +target_include_directories(test-chonk-aeons-budget PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/common)
++
++set(CPK4_FIXTURES "${CMAKE_BINARY_DIR}/cpk4-fixtures" CACHE PATH "CPK4 test fixtures")
++llama_build_and_test(test-chonk-expert-pack.cpp LABEL main LINK llama ggml Threads::Threads ARGS "${CPK4_FIXTURES}")
++target_include_directories(test-chonk-expert-pack PRIVATE ${PROJECT_SOURCE_DIR}/src)
++set_tests_properties(test-chonk-expert-pack PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1")
++if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CPK4_COUNT_PREAD AND NOT BUILD_SHARED_LIBS)
++    target_compile_definitions(test-chonk-expert-pack PRIVATE CPK4_COUNT_PREAD)
++    target_link_options(test-chonk-expert-pack PRIVATE "LINKER:--wrap=pread")
++endif()
 +
 +llama_build_and_test(test-chonk-host-reservation.cpp LABEL main)
 +target_include_directories(test-chonk-host-reservation PRIVATE ${PROJECT_SOURCE_DIR}/src)
@@ -107874,6 +108544,378 @@ index 0000000000000000000000000000000000000000..c2d94fe2da38c6c01ba6ec38bd940d72
 +    test_quant_and_dispatch_gates();
 +    std::printf("PASS test-chonk-ese-compact (%d checks)\n", g_checks);
 +    return 0;
++}
+diff --git a/tests/chonk/test-chonk-expert-pack.cpp b/tests/chonk/test-chonk-expert-pack.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..f51f2123dd0a5225d9fc0297a553dd4218e0caea
+--- /dev/null
++++ b/tests/chonk/test-chonk-expert-pack.cpp
+@@ -0,0 +1,366 @@
++#include "chonk/expert-pack.h"
++#include "chonk/nvme-direct.h"
++#include <deque>
++#include <filesystem>
++#include <fstream>
++#include <iostream>
++#include <numeric>
++#include <sstream>
++#include <iomanip>
++#ifdef __linux__
++#include <fcntl.h>
++#include <unistd.h>
++#endif
++
++using namespace chonk;
++using namespace chonk::cpk4;
++namespace fs=std::filesystem;
++
++static size_t checks=0, submissions=0, direct_reads=0, negatives=0, plain_reads=0;
++#ifdef CPK4_COUNT_PREAD
++static std::atomic<size_t> preads{0}, misaligned{0};
++extern "C" ssize_t __real_pread(int,void *,size_t,off_t);
++extern "C" ssize_t __wrap_pread(int fd,void * buf,size_t n,off_t pos) {
++    ++preads;
++    if (uintptr_t(buf)%A || n%A || pos%A) { ++misaligned; }
++    return __real_pread(fd,buf,n,pos);
++}
++#endif
++static void expect(bool ok, int line) {
++    if (!ok) { throw std::runtime_error("check failed at line "+std::to_string(line)); }
++    ++checks;
++}
++#define TEST(x) expect(bool(x),__LINE__)
++
++static std::string hex(const Digest & d) {
++    std::ostringstream s;
++    for (auto b:d) { s<<std::hex<<std::setfill('0')<<std::setw(2)<<int(b); }
++    return s.str();
++}
++
++static void arithmetic() {
++    TEST(hex(sha(reinterpret_cast<const u8 *>("abc"),3))==
++        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
++    TEST(hex(sha(nullptr,0))=="e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
++    for (size_t n=0; n<=160; ++n) {
++        std::vector<u8> b(n+1,0x5a);
++        Sha256 stream;
++        for (size_t i=0; i<n; ++i) { stream.add(&b[i],1); }
++        TEST(stream.finish()==sha(b.data(),n));
++    }
++    TEST(compatible(512,4096,512) && compatible(4096,4096,4096));
++    TEST(!compatible(8192,512,512) && !compatible(512,0,512) && !compatible(512,512,8192));
++    const auto g=geometry(17891328,4*M,256*M,32*M,8,32);
++    TEST(g.slot==18*M && g.slots==14 && g.qd==14);
++    TEST(!geometry(M,M,2*M-1,32*M,8,32).slots);
++    TEST(!geometry(M,M,256*M,M-1,8,32).slots);
++    TEST(!geometry(M,M,256*M,32*M,8,32,0).qd);
++    for (size_t t=1; t<=32; ++t) {
++        auto a=geometry(t*M-1,M,256*M,32*M,32,64);
++        TEST(a.slot==t*M && a.slot*a.slots<=256*M && a.qd<=a.slots);
++    }
++    bool bad=false;
++    try { (void)round_up(UINT64_MAX,A); } catch (const std::runtime_error &) { bad=true; }
++    TEST(bad);
++    bad=false;
++    try { (void)product(UINT64_MAX,2); } catch (const std::runtime_error &) { bad=true; }
++    TEST(bad);
++}
++
++struct FakeModel {
++    struct Layer {
++        ggml_tensor * ffn_gate_exps=nullptr;
++        ggml_tensor * ffn_up_exps=nullptr;
++        ggml_tensor * ffn_down_exps=nullptr;
++        ggml_tensor * ffn_gate_up_exps=nullptr;
++    };
++    struct Map { const void * addr; size_t size; };
++    std::array<Layer,12> layers{};
++    std::vector<Map> maps;
++    std::vector<std::vector<u8>> data;
++    std::vector<std::unique_ptr<ggml_context,decltype(&ggml_free)>> contexts;
++    std::vector<Source> src;
++    std::vector<Map> get_mappings() const { return maps; }
++    FakeModel(const fs::path & dir,int count) {
++        for (int i=0; i<count; ++i) {
++            auto path=(dir/("s"+std::to_string(i)+".gguf")).string();
++            File f(path);
++            data.emplace_back(f.length());
++            auto & buf=data.back();
++            f.read(0,buf.data(),buf.size());
++            src.push_back({path,buf.size()});
++            maps.push_back({buf.data(),buf.size()});
++            ggml_context * gg=nullptr;
++            std::unique_ptr<gguf_context,decltype(&gguf_free)> ctx(
++                gguf_init_from_buffer(buf.data(),buf.size(),{true,&gg}),&gguf_free);
++            TEST(ctx && gg && gguf_get_version(ctx.get())==3);
++            contexts.emplace_back(gg,&ggml_free);
++            for (int64_t t=0; t<gguf_get_n_tensors(ctx.get()); ++t) {
++                const auto * name=gguf_get_tensor_name(ctx.get(),t);
++                u32 id=0;
++                const int role=role_of(name,id);
++                if (role<0) { continue; }
++                auto * w=ggml_get_tensor(gg,name);
++                TEST(w && id<layers.size());
++                w->data=buf.data()+gguf_get_data_offset(ctx.get())+gguf_get_tensor_offset(ctx.get(),t);
++                auto & l=layers.at(id);
++                (role==0 ? l.ffn_gate_exps : role==1 ? l.ffn_up_exps : l.ffn_down_exps)=w;
++            }
++        }
++    }
++};
++
++struct Range {
++    const ggml_tensor * pack_weight;
++    const ggml_tensor * carry_weight;
++    int32_t carry_expert;
++    const u8 * src;
++    size_t size, stride;
++    u8 * dst;
++};
++
++struct Stage {
++    struct Slot { u8 * data; bool busy=false, quarantined=false; u64 gen=0; };
++    std::vector<u8> mem;
++    std::vector<Slot> slots;
++    size_t next=0, waits=0;
++    explicit Stage(size_t n):mem(4*M*n+A) {
++        auto * first=mem.data()+((A-uintptr_t(mem.data())%A)%A);
++        for (size_t i=0; i<n; ++i) { slots.push_back({first+4*M*i}); }
++    }
++    void wait(Slot & s) { if (s.busy) { ++waits; s.busy=false; } }
++};
++
++enum class Mode { Good, Short, Cancel, BadChunk, Fail, Full, Partial, Scaled, Small, Direct };
++
++static void exercise(Pack base, const FakeModel & m, const std::string & path, Mode mode) {
++    auto bindings=bind_model(base,m);
++    TEST(bindings.size()==12);
++    std::vector<Range> req;
++    std::vector<std::vector<u8>> dst;
++    for (const auto & kv:bindings) {
++        const auto * w=kv.first;
++        auto p=base.rows().at(kv.second.row).part.at(kv.second.part);
++        for (int e=2; e>=0; --e) {
++            if (mode==Mode::Partial && p.role==1) { continue; }
++            dst.emplace_back(p.stride+2,0xae);
++            req.push_back({mode==Mode::Scaled ? nullptr : w,e==1 ? w : nullptr,e,
++                           static_cast<const u8 *>(w->data)+e*p.stride,p.stride,p.stride,dst.back().data()+1});
++        }
++    }
++    if (mode==Mode::Good) {
++        dst.emplace_back(req.front().size+2,0xae);
++        req.push_back(req.front());
++        req.back().dst=dst.back().data()+1;
++    }
++    Stage st(2);
++    if (mode==Mode::Full) { for (auto & slot:st.slots) { slot.quarantined=true; } }
++    DemandReadEngine engine;
++    TEST(engine.init(2,2,4));
++    DemandUploadAdapter adp{};
++    std::vector<bool> leased(2,false);
++    bind_stage_demand_adapter(adp,st,leased,[&](Stage::Slot & s){st.wait(s);});
++    File file(path);
++    std::deque<std::pair<u64,size_t>> packets;
++    size_t issued=0, fallback=0;
++    adp.submit_os_ex=[&](u32 shard,u8 * buf,const AlignedReadGeometry & g,u64 tag,int32_t & op) {
++        TEST(shard==0 && !g.skew && g.aligned_offset%A==0 && g.aligned_size%A==0);
++        TEST(g.aligned_size==g.n_need && g.n_need==g.payload_size && g.n_need<=4*M && (uintptr_t(buf)%A)==0);
++        for (auto & slot:st.slots) { TEST(slot.data!=buf || !slot.busy); }
++        op=int32_t(++issued);
++        if (mode==Mode::Fail) { return SubmitResult::Failed; }
++        file.read(g.aligned_offset,buf,g.aligned_size);
++        if (mode==Mode::BadChunk) { buf[g.n_need-1]^=1; }
++        packets.emplace_front(tag,g.n_need);
++        return issued%2 ? SubmitResult::ImmediateSuccess : SubmitResult::Pending;
++    };
++    adp.reap_os=[&](u64 & tag,size_t & n,bool & ok,bool & cancel,u32) {
++        if (packets.empty()) { return false; }
++        tag=packets.front().first;
++        n=packets.front().second-(mode==Mode::Short ? 1 : 0);
++        packets.pop_front();
++        ok=true;
++        cancel=mode==Mode::Cancel;
++        return true;
++    };
++#ifdef __linux__
++    NvmeIocp io;
++    int fd=-1;
++    if (mode==Mode::Direct) {
++        for (size_t i=0; i<m.src.size(); ++i) {
++            const int src=::open(m.src[i].path.c_str(),O_RDONLY|O_DIRECT);
++            TEST(src>=0);
++            for (const auto & r:req) {
++                const auto & match=bindings.at(r.pack_weight);
++                const auto & part=base.rows()[match.row].part[match.part];
++                if (part.shard!=i) { continue; }
++                const size_t off=size_t(r.src-m.data[i].data()), skew=off%A;
++                const size_t n=round_up(skew+r.size,A);
++                TEST(n<=4*M);
++                const auto nr=::pread(src,st.slots[0].data,n,off_t(off-skew));
++                TEST(nr>=0 && size_t(nr)>=skew+r.size && !std::memcmp(st.slots[0].data+skew,r.src,r.size));
++                ++plain_reads;
++            }
++            TEST(::close(src)==0);
++        }
++        fd=::open(path.c_str(),O_RDONLY|O_DIRECT);
++        TEST(fd>=0);
++        io.single_attempt_file=0;
++        TEST(io.init_demand({fd},2,2));
++        bind_iocp_demand_adapter<NvmeIocp,NvmeSubmitStatus,NvmeDemandCompletion>(adp,io);
++    }
++#endif
++    Stats stats;
++    const auto used=dispatch(base,bindings,0,mode==Mode::Small ? M : 4*M,71,req,engine,adp,stats,
++        [&](size_t id,const u8 * p,int32_t si) {
++            auto & r=req.at(id);
++            TEST(!std::memcmp(p,r.src,r.size));
++            std::memcpy(r.dst,p,r.size);
++            st.slots.at(si).busy=true;
++        });
++#ifdef __linux__
++    if (mode==Mode::Direct) {
++        io.drain();
++        TEST(io.in_flight()==0 && engine.stats().reads_submitted==12);
++        direct_reads+=engine.stats().reads_submitted;
++        TEST(::close(fd)==0);
++    }
++#endif
++    for (size_t i=0; i<req.size(); ++i) {
++        auto & r=req[i];
++        if (!used[i]) {
++            TEST(std::all_of(r.dst,r.dst+r.size,[](u8 x){return x==0xae;}));
++            std::memcpy(r.dst,r.src,r.size);
++            ++fallback;
++        }
++        TEST(!std::memcmp(r.dst,r.src,r.size) && dst[i].front()==0xae && dst[i].back()==0xae);
++    }
++    if (mode==Mode::Good || mode==Mode::Direct) {
++        TEST(!fallback && base.ready() && stats.packed==12 && !stats.rejected && stats.attempted==12);
++        TEST(stats.useful==10891776 && stats.stored==2664*A && st.waits>=10);
++        if (mode==Mode::Good) { TEST(issued==12 && packets.empty()); submissions+=issued; }
++    } else if (mode==Mode::Partial || mode==Mode::Scaled) {
++        TEST(!issued && !stats.attempted && fallback==req.size() && base.ready());
++    } else if (mode==Mode::Small) {
++        TEST(issued==9 && stats.packed==9 && fallback==9 && base.ready());
++    } else {
++        TEST(!base.ready() && fallback==req.size() && !stats.packed);
++        TEST(!engine.in_flight_count());
++    }
++    TEST(!leased[0] && !leased[1]);
++}
++
++static void test_fixture(const fs::path & dir, int count, bool direct) {
++    FakeModel m(dir,count);
++    auto path=(dir/"model.cpk4").string();
++    Pack pack;
++    TEST(!pack.open((dir/"absent.cpk4").string(),m.src));
++    TEST(!pack.ready());
++    if (count==2) {
++        auto reversed=m.src;
++        std::reverse(reversed.begin(),reversed.end());
++        TEST(!pack.open(path,reversed));
++    }
++    TEST(pack.open(path,m.src) && pack.ready());
++    TEST(pack.rows().size()==4 && pack.max_blob()==3538944);
++    auto & weight=m.layers[6].ffn_gate_exps;
++    Live live;
++    live[{6,0}]=weight;
++    Pack other;
++    TEST(other.open(path,m.src,live));
++    static_cast<u8 *>(weight->data)[0]^=1;
++    TEST(!other.open(path,m.src,live));
++    static_cast<u8 *>(weight->data)[0]^=1;
++    weight->view_src=weight;
++    TEST(bind_model(pack,m).size()==9);
++    weight->view_src=nullptr;
++    const auto & rows=pack.rows();
++    for (size_t i=0; i<rows.size(); ++i) {
++        const auto & row=rows[i];
++        File file(path);
++        for (u32 e=0; e<row.experts; ++e) {
++            Job j;
++            TEST(!pack.plan(i,e,0,4*M,j) && !pack.plan(i,e,10,row.width-1,j));
++            TEST(!pack.plan(i,u32(row.experts),10,4*M,j));
++            TEST(pack.plan(i,e,10,4*M,j) && j.offset%A==0 && j.bytes%A==0);
++            Stage st(1);
++            u8 * buf=st.slots[0].data;
++            file.read(j.offset,buf,j.bytes);
++            TEST(pack.accept(j,10,buf,j.bytes) && !pack.accept(j,11,buf,j.bytes));
++            TEST(!pack.accept(j,10,buf+1,j.bytes) && !pack.accept(j,10,buf,j.bytes-1));
++            for (size_t p:std::array<size_t,3>{0,j.bytes/2,j.bytes-1}) {
++                buf[p]^=1;
++                TEST(!pack.accept(j,10,buf,j.bytes));
++                buf[p]^=1;
++            }
++        }
++    }
++    for (auto mode:{Mode::Good,Mode::Short,Mode::Cancel,Mode::BadChunk,Mode::Fail,Mode::Full,
++                    Mode::Partial,Mode::Scaled,Mode::Small}) { exercise(pack,m,path,mode); }
++    if (direct) { exercise(pack,m,path,Mode::Direct); }
++    std::vector<u8> original(pack.file_size());
++    File(path).read(0,original.data(),original.size());
++    const auto bad=dir/"cpp-invalid.cpk4";
++    TEST(!fs::exists(bad));
++    auto reject=[&](const std::vector<u8> & bytes) {
++        { std::ofstream out(bad,std::ios::binary); out.write(reinterpret_cast<const char *>(bytes.data()),bytes.size()); TEST(out.good()); }
++        Pack candidate;
++        TEST(!candidate.open(bad.string(),m.src) && !candidate.ready());
++        ++negatives;
++        TEST(fs::remove(bad));
++    };
++    const size_t blob=A+40*count+32*4+64*12;
++    for (size_t i:std::vector<size_t>{0,8,12,24,32,56,80,112,144,A,blob,8191,8192,original.size()-1}) {
++        auto mutant=original;
++        mutant[i]^=1;
++        reject(mutant);
++    }
++    auto repair=[](std::vector<u8> & b) {
++        std::fill_n(b.data()+112,32,0);
++        auto h=sha(b.data(),8192);
++        std::copy(h.begin(),h.end(),b.begin()+112);
++    };
++    auto bad_off=original;
++    std::fill_n(bad_off.data()+blob,8,0xff);
++    repair(bad_off);
++    reject(bad_off);
++    auto fraud=original;
++    fraud[8192]^=1;
++    const auto h=sha(fraud.data()+8192,A);
++    std::copy(h.begin(),h.end(),fraud.begin()+blob+32*12);
++    repair(fraud);
++    reject(fraud);
++    auto wrong_base=original;
++    wrong_base[A+8]^=1;
++    const auto source=sha(wrong_base.data()+A,40*count);
++    std::copy(source.begin(),source.end(),wrong_base.begin()+80);
++    repair(wrong_base);
++    reject(wrong_base);
++    original.push_back(0);
++    reject(original);
++    original.resize(original.size()-2);
++    reject(original);
++    original.resize(120);
++    reject(original);
++}
++
++int main(int argc,char ** argv) {
++    try {
++        TEST(argc==2 || (argc==3 && std::string(argv[2])=="--direct"));
++#ifndef __linux__
++        TEST(argc==2);
++#endif
++        arithmetic();
++        for (int n:{1,2}) { test_fixture(fs::path(argv[1])/std::to_string(n),n,argc==3); }
++#ifdef CPK4_COUNT_PREAD
++        TEST(preads.load()==direct_reads+plain_reads && !misaligned.load());
++        std::cout<<"pread_calls="<<preads<<" misaligned="<<misaligned<<" ";
++#endif
++        std::cout<<"PASS checks="<<checks<<" rejected="<<negatives<<" simulated_good_reads="<<submissions
++                 <<" direct_gguf="<<plain_reads<<" direct_cpk4="<<direct_reads<<"\n";
++        return 0;
++    } catch (const std::exception & e) {
++        std::cerr<<e.what()<<"\n";
++        return 1;
++    }
 +}
 diff --git a/tests/chonk/test-chonk-glm-loop-2e.cpp b/tests/chonk/test-chonk-glm-loop-2e.cpp
 new file mode 100644

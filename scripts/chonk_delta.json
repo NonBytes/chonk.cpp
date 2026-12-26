@@ -420,7 +420,8 @@
     "test-chonk-nvme-pipeline",
     "test-chonk-prefill-tier",
     "test-chonk-prefetch-credit",
-    "test-chonk-spec-union"
+    "test-chonk-spec-union",
+    "test-chonk-expert-pack"
   ],
   "build_targets": [
     "test-chonk-prefill",
@@ -469,7 +470,8 @@
     "test-chonk-nvme-pipeline",
     "test-chonk-prefill-tier",
     "test-chonk-prefetch-credit",
-    "test-chonk-spec-union"
+    "test-chonk-spec-union",
+    "test-chonk-expert-pack"
   ],
   "slots": [
     {
@@ -713,6 +715,34 @@
       ],
       "flags": [
         "CHONK_SPEC_UNION"
+      ],
+      "required_receipts": []
+    },
+    {
+      "slot": "13",
+      "milestone": "v3.0",
+      "max_upstream_files": 1,
+      "max_upstream_add": 64,
+      "max_upstream_del": 8,
+      "allowed_upstream_paths": [
+        "src/llama-moe-cache.cpp"
+      ],
+      "upstream_file_budgets": {
+        "src/llama-moe-cache.cpp": {
+          "add": 64,
+          "del": 8
+        }
+      },
+      "added_engine_files": [
+        "src/chonk/expert-pack.h",
+        "tests/chonk/test-chonk-expert-pack.cpp"
+      ],
+      "running_added_count": 204,
+      "new_ctests": [
+        "test-chonk-expert-pack"
+      ],
+      "flags": [
+        "CHONK_EXPERT_PACK"
       ],
       "required_receipts": []
     }
