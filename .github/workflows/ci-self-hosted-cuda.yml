@@ -1,0 +1,87 @@
+name: Manual CUDA qualification
+
+"on":
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Reviewed branch, tag or commit in this repository
+        type: string
+        required: true
+      cuda_archs:
+        description: CMake CUDA architectures (use 120a-real for MXFP8)
+        type: string
+        required: true
+        default: native
+      require_sm120:
+        description: Require the SM120 MXFP8 suite
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  cuda:
+    runs-on: [self-hosted, linux, x64, cuda]
+    env:
+      LLAMA_CPP_BASE_SHA: "5090ef2882aa8c665218b633b840ef48afd186c0"
+      CUDA_ARCHS: ${{ inputs.cuda_archs }}
+      REQUIRE_SM120: ${{ inputs.require_sm120 }}
+    steps:
+      - name: Validate manual inputs
+        shell: bash
+        env:
+          REVIEWED_REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          case "$REVIEWED_REF" in
+            ""|refs/pull/*|pull/*) exit 1 ;;
+          esac
+          [[ "$CUDA_ARCHS" =~ ^(native|[0-9]+a?(-real|-virtual)?(\;[0-9]+a?(-real|-virtual)?)*)$ ]]
+          if [[ "$REQUIRE_SM120" == true ]]; then
+            [[ ";$CUDA_ARCHS;" == *";120a-real;"* ]]
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Fetch and patch pinned llama.cpp
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init llama_src
+          git -C llama_src fetch --depth 1 https://github.com/ggml-org/llama.cpp.git "$LLAMA_CPP_BASE_SHA"
+          git -C llama_src checkout --detach "$LLAMA_CPP_BASE_SHA"
+          git -C llama_src apply --whitespace=error --check "$GITHUB_WORKSPACE/patches/chonk-v2.4.patch"
+          git -C llama_src apply --whitespace=error "$GITHUB_WORKSPACE/patches/chonk-v2.4.patch"
+
+      - name: Build and run fixture tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S llama_src -B llama_build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_CUDA=ON -DGGML_BACKEND_DL=OFF -DCMAKE_CUDA_ARCHITECTURES="$CUDA_ARCHS" \
+            -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_COMMON=ON -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_SERVER=OFF -DBUILD_SHARED_LIBS=OFF
+          cmake --build llama_build --target test-chonk-cuda test-chonk-tiny-moe-sha test-chonk-trajectory test-chonk-kld-math
+          llama_build/bin/test-chonk-tiny-moe-sha
+          llama_build/bin/test-chonk-trajectory
+          llama_build/bin/test-chonk-kld-math
+
+      - name: Require each device suite to exit zero
+        shell: bash
+        run: |
+          set -euo pipefail
+          llama_build/bin/test-chonk-cuda --only indexer
+          llama_build/bin/test-chonk-cuda --only gdp3 exact
+          llama_build/bin/test-chonk-cuda --only gdp3 tf32
+          llama_build/bin/test-chonk-cuda --only gdp3 bf16
+          llama_build/bin/test-chonk-cuda --only lmhead2bit
+          llama_build/bin/test-chonk-cuda --only argmax
+          llama_build/bin/test-chonk-cuda --only mm-small-k
+          llama_build/bin/test-chonk-cuda --only ese-mmvq
+          if [[ "$REQUIRE_SM120" == true ]]; then
+            llama_build/bin/test-chonk-cuda --only mxfp8
+          fi

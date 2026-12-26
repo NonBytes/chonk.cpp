@@ -81,9 +81,10 @@ def test_manifest_and_workflow():
     assert SLOT["slot"] == "05" and SLOT["running_added_count"] == 186
     assert SLOT["max_upstream_files"] == SLOT["max_upstream_add"] == SLOT["max_upstream_del"] == 0
     assert set(M["dead_end_policies"]) == {f"DE-{n:03}" for n in range(1, 23)}
-    assert len(set(M["required_ctests"])) == 42
-    assert len(set(M["build_targets"])) == 39
+    assert len(set(M["required_ctests"])) == 45
+    assert len(set(M["build_targets"])) == 42
     assert M["slots"][1]["slot"] == "06" and M["slots"][1]["running_added_count"] == 188
+    assert M["slots"][2]["slot"] == "07" and M["slots"][2]["running_added_count"] == 192
     for slot in M["slots"]:
         assert set(slot["new_ctests"]) <= set(M["required_ctests"]) & set(M["build_targets"])
     workflow = WORKFLOW.read_text(encoding="ascii")
@@ -96,7 +97,10 @@ def test_live_patch_matches_chonk_delta_manifest():
     if digest == M["baseline_patch_sha256"]:
         args = ["baseline"]
     else:
-        slot = "05" if digest == "8a2d0c1d2bd21e2897acaf0cc7bda544d7ee26b422c7e11ec2b75a972effaf52" else "06"
+        slot = {
+            "8a2d0c1d2bd21e2897acaf0cc7bda544d7ee26b422c7e11ec2b75a972effaf52": "05",
+            "79df2ddc3368ec4095f87a00ffb4b8fdba330aa16f8bc82753e665e7804a6745": "06",
+        }.get(digest, "07")
         args = [slot, "--launcher", ROOT / "chonk_launch.py"]
     result = invoke("--patch", PATCH, "--workflow", WORKFLOW, "--slot", *args)
     assert result.returncode == 0, result.stderr

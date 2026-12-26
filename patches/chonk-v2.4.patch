@@ -84277,10 +84277,10 @@ index 0000000000000000000000000000000000000000..a4c9ebfea198e44c6b7357b1387a79e4
 +endif()
 diff --git a/tests/chonk/CMakeLists.txt b/tests/chonk/CMakeLists.txt
 new file mode 100644
-index 0000000000000000000000000000000000000000..a1385ae4f31d610773484d59cbe5a6b531988dba
+index 0000000000000000000000000000000000000000..ed9b7bdbbac7b5e735b1f2002970a508b4c457c6
 --- /dev/null
 +++ b/tests/chonk/CMakeLists.txt
-@@ -0,0 +1,393 @@
+@@ -0,0 +1,409 @@
 +# All chonk tests. tests/CMakeLists.txt only has the add_subdirectory line, so a lane of v3.0 adds its tests in a new
 +# file here, 2a.cmake to 2e.cmake and 3a.cmake, and changes nothing else.
 +# The functions llama_build, llama_test and llama_build_and_test come from ../CMakeLists.txt.
@@ -84605,8 +84605,13 @@ index 0000000000000000000000000000000000000000..a1385ae4f31d610773484d59cbe5a6b5
 +    foreach(mode exact tf32 bf16)
 +        llama_test(test-chonk-cuda NAME test-chonk-cuda-gdp3-${mode} ARGS --only gdp3 ${mode})
 +    endforeach()
++    llama_test(test-chonk-cuda NAME test-chonk-cuda-argmax ARGS --only argmax)
++    llama_test(test-chonk-cuda NAME test-chonk-cuda-mm-small-k ARGS --only mm-small-k)
++    llama_test(test-chonk-cuda NAME test-chonk-cuda-ese-mmvq ARGS --only ese-mmvq)
 +    set_tests_properties(test-chonk-cuda-indexer test-chonk-cuda-mxfp8
-+        test-chonk-cuda-gdp3-exact test-chonk-cuda-gdp3-tf32 test-chonk-cuda-gdp3-bf16 PROPERTIES SKIP_RETURN_CODE 77)
++        test-chonk-cuda-gdp3-exact test-chonk-cuda-gdp3-tf32 test-chonk-cuda-gdp3-bf16
++        test-chonk-cuda-argmax test-chonk-cuda-mm-small-k test-chonk-cuda-ese-mmvq
++        PROPERTIES SKIP_RETURN_CODE 77)
 +endif()
 +
 +llama_build_and_test(test-draft-fit.cpp LABEL main) # llama-common for the fit
@@ -84674,6 +84679,17 @@ index 0000000000000000000000000000000000000000..a1385ae4f31d610773484d59cbe5a6b5
 +llama_build_and_test(test-chonk-phase-ledger.cpp LABEL main)
 +target_include_directories(test-chonk-phase-ledger PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/common)
 +set_tests_properties(test-chonk-phase-ledger PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1")
++
++llama_build_and_test(test-chonk-kld-math.cpp LABEL main)
++set_tests_properties(test-chonk-kld-math PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1")
++
++llama_build_and_test(test-chonk-trajectory.cpp LABEL main LINK llama ggml)
++target_include_directories(test-chonk-trajectory PRIVATE ${PROJECT_SOURCE_DIR}/src)
++set_tests_properties(test-chonk-trajectory PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1;LLAMA_MOE_CACHE_WARMUP=0")
++
++llama_build_and_test(test-chonk-tiny-moe-sha.cpp LABEL main LINK llama ggml)
++target_include_directories(test-chonk-tiny-moe-sha PRIVATE ${PROJECT_SOURCE_DIR}/src)
++set_tests_properties(test-chonk-tiny-moe-sha PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1;LLAMA_MOE_CACHE_WARMUP=0")
 diff --git a/tests/chonk/chat-parity.h b/tests/chonk/chat-parity.h
 new file mode 100644
 index 0000000000000000000000000000000000000000..25ea84262bde8bbb32f233a494ad98fc413ca270
@@ -85052,6 +85068,971 @@ index 0000000000000000000000000000000000000000..be1ceb947a84cc31a6f88845805789be
 +}
 +
 +} // namespace chonk_test_gdp
+diff --git a/tests/chonk/chonk-tiny-fixtures.h b/tests/chonk/chonk-tiny-fixtures.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..0d26842d164192ecbde6ef1709c800e621204bdd
+--- /dev/null
++++ b/tests/chonk/chonk-tiny-fixtures.h
+@@ -0,0 +1,959 @@
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <limits>
++#include <random>
++#include <set>
++#include <string>
++#include <utility>
++#include <vector>
++
++#ifdef CHONK_TINY_FIXTURES_WITH_LLAMA
++#include "ggml-cpp.h"
++#include "gguf.h"
++#include "llama-cpp.h"
++#include "llama-hparams.h"
++#endif
++
++namespace chonk_test {
++
++struct Sha256 {
++    uint32_t state[8] = {
++        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
++        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u,
++    };
++    uint64_t total_bytes = 0;
++    uint8_t  block[64]   = {};
++    size_t   block_len   = 0;
++
++    static inline uint32_t rotr(uint32_t x, uint32_t n) {
++        return (x >> n) | (x << (32u - n));
++    }
++
++    static inline uint32_t load_be32(const uint8_t * p) {
++        return (static_cast<uint32_t>(p[0]) << 24u) |
++               (static_cast<uint32_t>(p[1]) << 16u) |
++               (static_cast<uint32_t>(p[2]) << 8u)  |
++               static_cast<uint32_t>(p[3]);
++    }
++
++    static inline void store_be32(uint8_t * p, uint32_t v) {
++        p[0] = static_cast<uint8_t>((v >> 24u) & 0xffu);
++        p[1] = static_cast<uint8_t>((v >> 16u) & 0xffu);
++        p[2] = static_cast<uint8_t>((v >> 8u)  & 0xffu);
++        p[3] = static_cast<uint8_t>(v & 0xffu);
++    }
++
++    void compress(const uint8_t chunk[64]) {
++        static constexpr uint32_t k[64] = {
++            0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
++            0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
++            0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
++            0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
++            0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu,
++            0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
++            0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u,
++            0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
++            0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u,
++            0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
++            0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u,
++            0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
++            0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u,
++            0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
++            0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
++            0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
++        };
++
++        uint32_t w[64];
++        for (int i = 0; i < 16; ++i) {
++            w[i] = load_be32(chunk + static_cast<size_t>(i) * 4u);
++        }
++        for (int i = 16; i < 64; ++i) {
++            const uint32_t s0 = rotr(w[i - 15], 7u) ^ rotr(w[i - 15], 18u) ^ (w[i - 15] >> 3u);
++            const uint32_t s1 = rotr(w[i - 2], 17u) ^ rotr(w[i - 2], 19u) ^ (w[i - 2] >> 10u);
++            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
++        }
++
++        uint32_t a = state[0];
++        uint32_t b = state[1];
++        uint32_t c = state[2];
++        uint32_t d = state[3];
++        uint32_t e = state[4];
++        uint32_t f = state[5];
++        uint32_t g = state[6];
++        uint32_t h = state[7];
++
++        for (int i = 0; i < 64; ++i) {
++            const uint32_t s1    = rotr(e, 6u) ^ rotr(e, 11u) ^ rotr(e, 25u);
++            const uint32_t ch    = (e & f) ^ ((~e) & g);
++            const uint32_t temp1 = h + s1 + ch + k[i] + w[i];
++            const uint32_t s0    = rotr(a, 2u) ^ rotr(a, 13u) ^ rotr(a, 22u);
++            const uint32_t maj   = (a & b) ^ (a & c) ^ (b & c);
++            const uint32_t temp2 = s0 + maj;
++
++            h = g;
++            g = f;
++            f = e;
++            e = d + temp1;
++            d = c;
++            c = b;
++            b = a;
++            a = temp1 + temp2;
++        }
++
++        state[0] += a;
++        state[1] += b;
++        state[2] += c;
++        state[3] += d;
++        state[4] += e;
++        state[5] += f;
++        state[6] += g;
++        state[7] += h;
++    }
++
++    void update(const void * data, size_t len) {
++        if (len == 0) {
++            return;
++        }
++        const auto * p = static_cast<const uint8_t *>(data);
++        total_bytes += static_cast<uint64_t>(len);
++
++        if (block_len > 0) {
++            const size_t take = (std::min)(len, static_cast<size_t>(64u) - block_len);
++            std::memcpy(block + block_len, p, take);
++            block_len += take;
++            p += take;
++            len -= take;
++            if (block_len == 64u) {
++                compress(block);
++                block_len = 0;
++            }
++        }
++
++        while (len >= 64u) {
++            compress(p);
++            p += 64u;
++            len -= 64u;
++        }
++
++        if (len > 0) {
++            std::memcpy(block, p, len);
++            block_len = len;
++        }
++    }
++
++    void update_u32_le(uint32_t v) {
++        const uint8_t b[4] = {
++            static_cast<uint8_t>(v & 0xffu),
++            static_cast<uint8_t>((v >> 8u) & 0xffu),
++            static_cast<uint8_t>((v >> 16u) & 0xffu),
++            static_cast<uint8_t>((v >> 24u) & 0xffu),
++        };
++        update(b, 4u);
++    }
++
++    void update_i32_le(int32_t v) {
++        update_u32_le(static_cast<uint32_t>(v));
++    }
++
++    void update_f32_canonical(float v) {
++        if (v == 0.0f) {
++            v = 0.0f;
++        }
++        uint32_t bits = 0;
++        std::memcpy(&bits, &v, sizeof(bits));
++        update_u32_le(bits);
++    }
++
++    std::array<uint8_t, 32> finish() {
++        const uint64_t total_bits = total_bytes * 8ull;
++        const uint8_t one = 0x80u;
++        update(&one, 1u);
++
++        uint8_t zeros[64] = {};
++        if (block_len > 56u) {
++            update(zeros, static_cast<size_t>(64u) - block_len);
++        }
++        if (block_len < 56u) {
++            update(zeros, static_cast<size_t>(56u) - block_len);
++        }
++
++        uint8_t len_be[8];
++        store_be32(len_be, static_cast<uint32_t>(total_bits >> 32u));
++        store_be32(len_be + 4, static_cast<uint32_t>(total_bits & 0xffffffffu));
++        std::memcpy(block + 56u, len_be, 8u);
++        compress(block);
++        block_len = 0;
++
++        std::array<uint8_t, 32> digest{};
++        for (int i = 0; i < 8; ++i) {
++            store_be32(digest.data() + static_cast<size_t>(i) * 4u, state[i]);
++        }
++        return digest;
++    }
++};
++
++inline std::array<uint8_t, 32> sha256_bytes(const void * data, size_t len) {
++    Sha256 hasher;
++    hasher.update(data, len);
++    return hasher.finish();
++}
++
++inline std::string bytes_to_hex(const std::array<uint8_t, 32> & digest) {
++    static constexpr char hex[] = "0123456789abcdef";
++    std::string out(64u, '0');
++    for (size_t i = 0; i < digest.size(); ++i) {
++        out[2u * i]      = hex[(digest[i] >> 4u) & 0x0fu];
++        out[2u * i + 1u] = hex[digest[i] & 0x0fu];
++    }
++    return out;
++}
++
++inline std::string sha256_hex(const void * data, size_t len) {
++    return bytes_to_hex(sha256_bytes(data, len));
++}
++
++inline std::string sha256_tokens_hex(const std::vector<int32_t> & tokens) {
++    Sha256 hasher;
++    hasher.update_u32_le(static_cast<uint32_t>(tokens.size()));
++    for (int32_t tok : tokens) {
++        hasher.update_i32_le(tok);
++    }
++    return bytes_to_hex(hasher.finish());
++}
++
++inline std::string sha256_floats_hex(const std::vector<float> & values) {
++    Sha256 hasher;
++    hasher.update_u32_le(static_cast<uint32_t>(values.size()));
++    for (float v : values) {
++        hasher.update_f32_canonical(v);
++    }
++    return bytes_to_hex(hasher.finish());
++}
++
++inline bool compute_kl_fp64(
++        const float * ref,
++        const float * cand,
++        size_t        n_vocab,
++        double *      kl_out,
++        bool *        top1_match_out = nullptr) {
++    if (ref == nullptr || cand == nullptr || n_vocab == 0u || kl_out == nullptr) {
++        return false;
++    }
++
++    double max_ref  = -std::numeric_limits<double>::infinity();
++    double max_cand = -std::numeric_limits<double>::infinity();
++    size_t arg_ref  = 0u;
++    size_t arg_cand = 0u;
++
++    for (size_t i = 0; i < n_vocab; ++i) {
++        if (!std::isfinite(ref[i]) || !std::isfinite(cand[i])) {
++            return false;
++        }
++        const double rv = static_cast<double>(ref[i]);
++        const double cv = static_cast<double>(cand[i]);
++        if (i == 0u || rv > max_ref) {
++            max_ref = rv;
++            arg_ref = i;
++        }
++        if (i == 0u || cv > max_cand) {
++            max_cand = cv;
++            arg_cand = i;
++        }
++    }
++
++    double sum_exp_ref  = 0.0;
++    double sum_exp_cand = 0.0;
++    for (size_t i = 0; i < n_vocab; ++i) {
++        sum_exp_ref  += std::exp(static_cast<double>(ref[i]) - max_ref);
++        sum_exp_cand += std::exp(static_cast<double>(cand[i]) - max_cand);
++    }
++
++    if (!std::isfinite(sum_exp_ref) || !(sum_exp_ref > 0.0) ||
++        !std::isfinite(sum_exp_cand) || !(sum_exp_cand > 0.0)) {
++        return false;
++    }
++
++    const double log_z_ref  = std::log(sum_exp_ref);
++    const double log_z_cand = std::log(sum_exp_cand);
++
++    double kl = 0.0;
++    for (size_t i = 0; i < n_vocab; ++i) {
++        const double log_p = (static_cast<double>(ref[i]) - max_ref) - log_z_ref;
++        const double log_q = (static_cast<double>(cand[i]) - max_cand) - log_z_cand;
++        const double p     = std::exp(log_p);
++        if (p > 0.0) {
++            kl += p * (log_p - log_q);
++        }
++    }
++
++    if (!std::isfinite(kl)) {
++        return false;
++    }
++    if (kl < 0.0) {
++        kl = 0.0;
++    }
++
++    *kl_out = kl;
++    if (top1_match_out != nullptr) {
++        *top1_match_out = (arg_ref == arg_cand);
++    }
++    return true;
++}
++
++inline double compute_loop_rate(
++        const std::vector<int32_t> & tokens,
++        size_t                       ngram       = 16u,
++        size_t                       window      = 256u,
++        size_t                       min_repeats = 3u) {
++    if (tokens.empty() || ngram == 0u || window < ngram || tokens.size() < ngram || min_repeats == 0u) {
++        return 0.0;
++    }
++
++    size_t in_loop = 0u;
++    for (size_t t = ngram - 1u; t < tokens.size(); ++t) {
++        const size_t tail_start = t + 1u - ngram;
++        const size_t win_start  = (t + 1u > window) ? (t + 1u - window) : 0u;
++        size_t matches = 0u;
++        for (size_t s = win_start; s <= tail_start; ++s) {
++            bool same = true;
++            for (size_t k = 0u; k < ngram; ++k) {
++                if (tokens[s + k] != tokens[tail_start + k]) {
++                    same = false;
++                    break;
++                }
++            }
++            if (same) {
++                ++matches;
++                if (matches >= min_repeats) {
++                    ++in_loop;
++                    break;
++                }
++            }
++        }
++    }
++
++    return static_cast<double>(in_loop) / static_cast<double>(tokens.size());
++}
++
++struct StatePage {
++    uint32_t           layer_id = 0u;
++    uint32_t           page_id  = 0u;
++    std::vector<float> values;
++};
++
++struct LiveStateSnapshot {
++    uint32_t               committed_pos = 0u;
++    std::vector<StatePage> kv_swa_pages;
++    std::vector<StatePage> kda_conv_history;
++    std::vector<StatePage> csa_pool_groups;
++    std::vector<StatePage> engram_rows;
++    uint64_t               opaque_arena_addr = 0ull;
++    std::vector<uint8_t>   dead_padding;
++};
++
++struct CanonicalStateDiff {
++    bool        equal = true;
++    std::string section;
++    uint32_t    layer_id = 0u;
++    uint32_t    page_id  = 0u;
++};
++
++inline std::vector<const StatePage *> sorted_state_pages(const std::vector<StatePage> & pages) {
++    std::vector<const StatePage *> ptrs;
++    ptrs.reserve(pages.size());
++    for (const StatePage & page : pages) {
++        ptrs.push_back(&page);
++    }
++    std::sort(ptrs.begin(), ptrs.end(), [](const StatePage * a, const StatePage * b) {
++        if (a->layer_id != b->layer_id) {
++            return a->layer_id < b->layer_id;
++        }
++        return a->page_id < b->page_id;
++    });
++    return ptrs;
++}
++
++inline void hash_state_section(Sha256 & hasher, const char * tag, const std::vector<StatePage> & pages) {
++    hasher.update(tag, std::strlen(tag));
++    const auto sorted = sorted_state_pages(pages);
++    hasher.update_u32_le(static_cast<uint32_t>(sorted.size()));
++    for (const StatePage * page : sorted) {
++        hasher.update_u32_le(page->layer_id);
++        hasher.update_u32_le(page->page_id);
++        hasher.update_u32_le(static_cast<uint32_t>(page->values.size()));
++        for (float v : page->values) {
++            hasher.update_f32_canonical(v);
++        }
++    }
++}
++
++inline std::array<uint8_t, 32> canonical_snapshot_sha256(const LiveStateSnapshot & snap) {
++    Sha256 hasher;
++    hasher.update_u32_le(snap.committed_pos);
++    hash_state_section(hasher, "kv_swa", snap.kv_swa_pages);
++    hash_state_section(hasher, "kda_conv", snap.kda_conv_history);
++    hash_state_section(hasher, "csa_pool", snap.csa_pool_groups);
++    hash_state_section(hasher, "engram", snap.engram_rows);
++    return hasher.finish();
++}
++
++inline bool compare_state_section(
++        const char *                   name,
++        const std::vector<StatePage> & a,
++        const std::vector<StatePage> & b,
++        CanonicalStateDiff *           diff) {
++    const auto sa = sorted_state_pages(a);
++    const auto sb = sorted_state_pages(b);
++    if (sa.size() != sb.size()) {
++        if (diff != nullptr) {
++            diff->equal    = false;
++            diff->section  = name;
++            diff->layer_id = 0u;
++            diff->page_id  = 0u;
++        }
++        return false;
++    }
++    for (size_t i = 0; i < sa.size(); ++i) {
++        if (sa[i]->layer_id != sb[i]->layer_id ||
++            sa[i]->page_id != sb[i]->page_id ||
++            sa[i]->values.size() != sb[i]->values.size()) {
++            if (diff != nullptr) {
++                diff->equal    = false;
++                diff->section  = name;
++                diff->layer_id = sa[i]->layer_id;
++                diff->page_id  = sa[i]->page_id;
++            }
++            return false;
++        }
++        for (size_t j = 0; j < sa[i]->values.size(); ++j) {
++            const float va = sa[i]->values[j] == 0.0f ? 0.0f : sa[i]->values[j];
++            const float vb = sb[i]->values[j] == 0.0f ? 0.0f : sb[i]->values[j];
++            uint32_t ba = 0u;
++            uint32_t bb = 0u;
++            std::memcpy(&ba, &va, sizeof(ba));
++            std::memcpy(&bb, &vb, sizeof(bb));
++            if (ba != bb) {
++                if (diff != nullptr) {
++                    diff->equal    = false;
++                    diff->section  = name;
++                    diff->layer_id = sa[i]->layer_id;
++                    diff->page_id  = sa[i]->page_id;
++                }
++                return false;
++            }
++        }
++    }
++    return true;
++}
++
++inline bool snapshot_equal(
++        const LiveStateSnapshot & a,
++        const LiveStateSnapshot & b,
++        CanonicalStateDiff *      diff = nullptr) {
++    if (diff != nullptr) {
++        *diff = CanonicalStateDiff{};
++    }
++    if (a.committed_pos != b.committed_pos) {
++        if (diff != nullptr) {
++            diff->equal   = false;
++            diff->section = "committed_pos";
++        }
++        return false;
++    }
++    if (!compare_state_section("kv_swa", a.kv_swa_pages, b.kv_swa_pages, diff)) {
++        return false;
++    }
++    if (!compare_state_section("kda_conv", a.kda_conv_history, b.kda_conv_history, diff)) {
++        return false;
++    }
++    if (!compare_state_section("csa_pool", a.csa_pool_groups, b.csa_pool_groups, diff)) {
++        return false;
++    }
++    if (!compare_state_section("engram", a.engram_rows, b.engram_rows, diff)) {
++        return false;
++    }
++    return canonical_snapshot_sha256(a) == canonical_snapshot_sha256(b);
++}
++
++struct RollbackAttemptSession {
++    LiveStateSnapshot committed;
++    LiveStateSnapshot staging;
++    uint64_t          scheduler_handle_id = 0ull;
++    bool              attempt_valid       = false;
++
++    void begin_attempt(uint64_t handle_id, const LiveStateSnapshot & speculative_state) {
++        staging             = speculative_state;
++        scheduler_handle_id = handle_id;
++        attempt_valid       = true;
++    }
++
++    bool restore_or_invalidate(const LiveStateSnapshot & target_snap, bool inject_restore_failure) {
++        if (!attempt_valid || inject_restore_failure) {
++            attempt_valid       = false;
++            scheduler_handle_id = 0ull;
++            staging             = committed;
++            return false;
++        }
++        staging             = target_snap;
++        committed           = target_snap;
++        attempt_valid       = false;
++        scheduler_handle_id = 0ull;
++        return true;
++    }
++};
++
++#ifdef CHONK_TINY_FIXTURES_WITH_LLAMA
++
++inline uint64_t fnv1a_hash_str(const char * s) {
++    uint64_t h = 14695981039346656037ull;
++    for (const auto * p = reinterpret_cast<const unsigned char *>(s); *p != 0u; ++p) {
++        h ^= static_cast<uint64_t>(*p);
++        h *= 1099511628211ull;
++    }
++    return h;
++}
++
++inline bool str_ends_with(const std::string & s, const char * suffix) {
++    const size_t n = std::strlen(suffix);
++    return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
++}
++
++inline std::string arch_kv(const char * arch, const char * suffix) {
++    return std::string(arch) + "." + suffix;
++}
++
++inline void init_seeded_model_weights(ggml_tensor * t, void *) {
++    const std::string name(t->name);
++    std::mt19937_64 rng(fnv1a_hash_str(t->name));
++    std::vector<float> data(static_cast<size_t>(ggml_nelements(t)));
++
++    if (str_ends_with(name, ".ssm_a")) {
++        std::uniform_real_distribution<float> dist(0.3f, 0.8f);
++        for (float & v : data) {
++            v = dist(rng);
++        }
++    } else if (str_ends_with(name, "norm.weight") ||
++               str_ends_with(name, "enorm.weight") ||
++               str_ends_with(name, "hnorm.weight") ||
++               name.find("_norm") != std::string::npos) {
++        std::normal_distribution<float> dist(1.0f, 0.05f);
++        for (float & v : data) {
++            v = dist(rng);
++        }
++    } else if (str_ends_with(name, ".bias")) {
++        std::normal_distribution<float> dist(0.0f, 0.05f);
++        for (float & v : data) {
++            v = dist(rng);
++        }
++    } else {
++        std::normal_distribution<float> dist(0.0f, 0.08f);
++        for (float & v : data) {
++            v = dist(rng);
++        }
++    }
++
++    if (t->type == GGML_TYPE_F32) {
++        ggml_backend_tensor_set(t, data.data(), 0u, ggml_nbytes(t));
++    } else {
++        std::vector<uint8_t> raw(ggml_nbytes(t));
++        ggml_quantize_chunk(
++                t->type,
++                data.data(),
++                raw.data(),
++                0,
++                ggml_nelements(t) / t->ne[0],
++                t->ne[0],
++                nullptr);
++        ggml_backend_tensor_set(t, raw.data(), 0u, raw.size());
++    }
++}
++
++struct TinyBailing3Config {
++    uint32_t n_vocab             = 64u;
++    uint32_t n_embd              = 32u;
++    uint32_t n_layer             = 2u;
++    uint32_t n_layer_dense_lead  = 1u;
++    uint32_t n_ff                = 32u;
++    uint32_t n_ff_exp            = 16u;
++    uint32_t n_ff_shexp          = 16u;
++    uint32_t n_head              = 2u;
++    uint32_t head_dim_kda        = 16u;
++    uint32_t d_conv              = 4u;
++    uint32_t q_lora_rank         = 16u;
++    uint32_t kv_lora_rank        = 16u;
++    uint32_t qk_nope             = 8u;
++    uint32_t qk_rope             = 8u;
++    uint32_t v_head_dim          = 8u;
++    uint32_t n_expert            = 4u;
++    uint32_t n_expert_used       = 2u;
++    uint32_t n_ctx               = 512u;
++    bool     use_indexer         = true;
++    uint32_t indexer_n_head      = 2u;
++    uint32_t indexer_head_dim    = 16u;
++    uint32_t indexer_top_k       = 16u;
++    uint32_t indexer_kpool       = 4u;
++    bool     indexer_select_tail = true;
++};
++
++inline llama_model_ptr make_tiny_bailing3_model(const TinyBailing3Config & cfg = TinyBailing3Config{}) {
++    const char * arch = "bailingmoe3";
++    gguf_context_ptr ctx(gguf_init_empty());
++    auto u32 = [&](const char * suffix, uint32_t v) { gguf_set_val_u32(ctx.get(), arch_kv(arch, suffix).c_str(), v); };
++    auto f32 = [&](const char * suffix, float v)    { gguf_set_val_f32(ctx.get(), arch_kv(arch, suffix).c_str(), v); };
++    auto bln = [&](const char * suffix, bool v)     { gguf_set_val_bool(ctx.get(), arch_kv(arch, suffix).c_str(), v); };
++
++    gguf_set_val_str(ctx.get(), "general.architecture", arch);
++    gguf_set_val_str(ctx.get(), "tokenizer.ggml.model", "no_vocab");
++    u32("vocab_size", cfg.n_vocab);
++    u32("context_length", cfg.n_ctx);
++    u32("embedding_length", cfg.n_embd);
++    u32("block_count", cfg.n_layer);
++    u32("feed_forward_length", cfg.n_ff);
++    u32("attention.head_count", cfg.n_head);
++
++    std::vector<uint32_t> n_head_kv(cfg.n_layer, 0u);
++    n_head_kv[cfg.n_layer - 1u] = 1u;
++    gguf_set_arr_data(
++            ctx.get(),
++            arch_kv(arch, "attention.head_count_kv").c_str(),
++            GGUF_TYPE_UINT32,
++            n_head_kv.data(),
++            n_head_kv.size());
++
++    u32("attention.key_length", cfg.kv_lora_rank + cfg.qk_rope);
++    u32("attention.key_length_mla", cfg.qk_nope + cfg.qk_rope);
++    u32("attention.value_length_mla", cfg.v_head_dim);
++    u32("attention.kv_lora_rank", cfg.kv_lora_rank);
++    u32("attention.q_lora_rank", cfg.q_lora_rank);
++    u32("rope.dimension_count", cfg.qk_rope);
++    f32("rope.freq_base", 10000.0f);
++    f32("attention.layer_norm_rms_epsilon", 1e-6f);
++    u32("ssm.conv_kernel", cfg.d_conv);
++    u32("kda.head_dim", cfg.head_dim_kda);
++    bln("kda.safe_gate", true);
++    f32("kda.gate_lower_bound", -5.0f);
++
++    u32("expert_count", cfg.n_expert);
++    u32("expert_used_count", cfg.n_expert_used);
++    u32("expert_feed_forward_length", cfg.n_ff_exp);
++    u32("expert_shared_feed_forward_length", cfg.n_ff_shexp);
++    u32("expert_shared_count", 1u);
++    u32("leading_dense_block_count", cfg.n_layer_dense_lead);
++    f32("expert_weights_scale", 2.5f);
++    bln("expert_weights_norm", true);
++    u32("expert_gating_func", static_cast<uint32_t>(LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID));
++
++    if (cfg.use_indexer) {
++        const int32_t half = static_cast<int32_t>(cfg.qk_rope / 2u);
++        const int32_t s0   = (std::max)(static_cast<int32_t>(1), half / 4);
++        const int32_t s1   = (half - s0) / 2;
++        const int32_t s2   = half - s0 - s1;
++        const int32_t sections[4] = { s0, s1, s2, 0 };
++        gguf_set_arr_data(
++                ctx.get(),
++                arch_kv(arch, "rope.dimension_sections").c_str(),
++                GGUF_TYPE_INT32,
++                sections,
++                4u);
++
++        f32("attention.layer_norm_epsilon", 1e-6f);
++        u32("attention.indexer.head_count", cfg.indexer_n_head);
++        u32("attention.indexer.key_length", cfg.indexer_head_dim);
++        u32("attention.indexer.top_k", cfg.indexer_top_k);
++        u32("attention.indexer.kpool", cfg.indexer_kpool);
++        bln("attention.indexer.kpool_select_tail", cfg.indexer_select_tail);
++
++        std::vector<uint32_t> idx_types(cfg.n_layer, 0u);
++        for (uint32_t il = 0; il < cfg.n_layer; ++il) {
++            idx_types[il] = n_head_kv[il] > 0u ? 1u : 0u;
++        }
++        gguf_set_arr_data(
++                ctx.get(),
++                arch_kv(arch, "attention.indexer.types").c_str(),
++                GGUF_TYPE_UINT32,
++                idx_types.data(),
++                idx_types.size());
++    }
++
++    ggml_backend_dev_t devs[] = { nullptr };
++    llama_model_params mparams = llama_model_default_params();
++    mparams.n_gpu_layers = 0;
++    mparams.devices      = devs;
++    return llama_model_ptr(llama_model_init_from_user(ctx.get(), init_seeded_model_weights, nullptr, mparams));
++}
++
++inline llama_model_ptr make_tiny_nemochonk_model(uint32_t n_vocab = 64u, uint32_t n_ctx = 256u) {
++    const char * arch = "nemochonk";
++    gguf_context_ptr ctx(gguf_init_empty());
++    auto u32 = [&](const char * suffix, uint32_t v) { gguf_set_val_u32(ctx.get(), arch_kv(arch, suffix).c_str(), v); };
++    auto f32 = [&](const char * suffix, float v)    { gguf_set_val_f32(ctx.get(), arch_kv(arch, suffix).c_str(), v); };
++    auto bln = [&](const char * suffix, bool v)     { gguf_set_val_bool(ctx.get(), arch_kv(arch, suffix).c_str(), v); };
++
++    gguf_set_val_str(ctx.get(), "general.architecture", arch);
++    gguf_set_val_str(ctx.get(), "tokenizer.ggml.model", "none");
++    u32("vocab_size", n_vocab);
++    u32("context_length", n_ctx);
++    u32("embedding_length", 64u);
++    u32("feed_forward_length", 0u);
++    u32("block_count", 2u);
++    u32("attention.head_count", 2u);
++    const uint32_t heads[2] = { 0u, 1u };
++    gguf_set_arr_data(ctx.get(), arch_kv(arch, "attention.head_count_kv").c_str(), GGUF_TYPE_UINT32, heads, 2u);
++    f32("attention.layer_norm_rms_epsilon", 1e-5f);
++    f32("attention.layer_norm_epsilon", 1e-5f);
++    u32("attention.indexer.head_count", 2u);
++    u32("attention.indexer.key_length", 32u);
++    u32("attention.indexer.top_k", 16u);
++    u32("ssm.conv_kernel", 4u);
++    u32("ssm.inner_size", 64u);
++    u32("ssm.state_size", 128u);
++    u32("ssm.time_step_rank", 1u);
++    u32("ssm.group_count", 1u);
++    u32("hyper_connection.count", 3u);
++    u32("moe_latent_size", 64u);
++    u32("expert_count", 4u);
++    u32("expert_used_count", 2u);
++    u32("expert_shared_count", 1u);
++    u32("expert_feed_forward_length", 64u);
++    f32("expert_weights_scale", 1.0f);
++    bln("expert_weights_norm", true);
++    u32("expert_gating_func", static_cast<uint32_t>(LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID));
++    gguf_set_val_str(ctx.get(), arch_kv(arch, "router_bias_space").c_str(), "score");
++
++    ggml_backend_dev_t devs[] = { nullptr };
++    llama_model_params mparams = llama_model_default_params();
++    mparams.n_gpu_layers = 0;
++    mparams.devices      = devs;
++    return llama_model_ptr(llama_model_init_from_user(ctx.get(), init_seeded_model_weights, nullptr, mparams));
++}
++
++inline llama_model_ptr make_tiny_glm_loop_model(uint32_t n_vocab = 64u, uint32_t n_ctx = 256u) {
++    const char * arch = "glm-loop";
++    gguf_context_ptr ctx(gguf_init_empty());
++    auto u32 = [&](const char * suffix, uint32_t v) { gguf_set_val_u32(ctx.get(), arch_kv(arch, suffix).c_str(), v); };
++    auto f32 = [&](const char * suffix, float v)    { gguf_set_val_f32(ctx.get(), arch_kv(arch, suffix).c_str(), v); };
++
++    gguf_set_val_str(ctx.get(), "general.architecture", arch);
++    gguf_set_val_str(ctx.get(), "tokenizer.ggml.model", "no_vocab");
++    u32("vocab_size", n_vocab);
++    u32("context_length", n_ctx);
++    u32("embedding_length", 128u);
++    u32("block_count", 5u);
++    u32("leading_dense_block_count", 0u);
++    u32("feed_forward_length", 64u);
++    u32("attention.head_count", 2u);
++    u32("attention.head_count_kv", 1u);
++    u32("attention.key_length", 96u);
++    u32("attention.value_length", 64u);
++    u32("rope.dimension_count", 32u);
++    u32("attention.key_length_mla", 64u);
++    u32("attention.value_length_mla", 64u);
++    u32("attention.q_lora_rank", 64u);
++    u32("attention.kv_lora_rank", 64u);
++    f32("attention.layer_norm_epsilon", 1e-5f);
++    f32("attention.layer_norm_rms_epsilon", 1e-5f);
++    u32("attention.indexer.head_count", 4u);
++    u32("attention.indexer.key_length", 64u);
++    u32("attention.indexer.top_k", 8u);
++    u32("attention.sliding_window", 8u);
++    u32("loop.start", 2u);
++    u32("loop.end", 4u);
++    u32("loop.count", 2u);
++    const uint32_t indexer[5] = { 1u, 0u, 1u, 0u, 0u };
++    gguf_set_arr_data(ctx.get(), arch_kv(arch, "attention.indexer.types").c_str(), GGUF_TYPE_UINT32, indexer, 5u);
++    u32("expert_count", 4u);
++    u32("expert_used_count", 2u);
++    u32("expert_shared_count", 1u);
++    u32("expert_feed_forward_length", 64u);
++
++    ggml_backend_dev_t devs[] = { nullptr };
++    llama_model_params mparams = llama_model_default_params();
++    mparams.n_gpu_layers = 0;
++    mparams.devices      = devs;
++    return llama_model_ptr(llama_model_init_from_user(ctx.get(), init_seeded_model_weights, nullptr, mparams));
++}
++
++inline llama_model_ptr make_tiny_deepseek41_model(uint32_t n_vocab = 64u, uint32_t n_ctx = 256u) {
++    const char * arch = "deepseek41";
++    gguf_context_ptr ctx(gguf_init_empty());
++    auto u32 = [&](const char * suffix, uint32_t v) { gguf_set_val_u32(ctx.get(), arch_kv(arch, suffix).c_str(), v); };
++    auto f32 = [&](const char * suffix, float v)    { gguf_set_val_f32(ctx.get(), arch_kv(arch, suffix).c_str(), v); };
++    auto bln = [&](const char * suffix, bool v)     { gguf_set_val_bool(ctx.get(), arch_kv(arch, suffix).c_str(), v); };
++
++    gguf_set_val_str(ctx.get(), "general.architecture", arch);
++    gguf_set_val_str(ctx.get(), "tokenizer.ggml.model", "no_vocab");
++    u32("vocab_size", n_vocab);
++    u32("context_length", n_ctx);
++    u32("embedding_length", 128u);
++    u32("block_count", 3u);
++    u32("feed_forward_length", 64u);
++    u32("attention.head_count", 2u);
++    u32("attention.head_count_kv", 1u);
++    u32("attention.key_length", 64u);
++    u32("attention.value_length", 64u);
++    u32("rope.dimension_count", 32u);
++    f32("attention.layer_norm_rms_epsilon", 1e-5f);
++    u32("attention.q_lora_rank", 32u);
++    u32("attention.sliding_window", 8u);
++    u32("attention.output_group_count", 2u);
++    u32("attention.output_lora_rank", 32u);
++    f32("attention.compress_rope_freq_base", 160000.0f);
++
++    const uint32_t ratios[3]  = { 0u, 2u, 2u };
++    const uint32_t kv_src[1]  = { 1u };
++    const uint32_t idx_src[1] = { 1u };
++    gguf_set_arr_data(ctx.get(), arch_kv(arch, "attention.compress_ratios").c_str(), GGUF_TYPE_UINT32, ratios, 3u);
++    gguf_set_arr_data(ctx.get(), arch_kv(arch, "attention.kv_source_layers").c_str(), GGUF_TYPE_UINT32, kv_src, 1u);
++    gguf_set_arr_data(ctx.get(), arch_kv(arch, "attention.indexer.source_layers").c_str(), GGUF_TYPE_UINT32, idx_src, 1u);
++
++    u32("attention.indexer.head_count", 2u);
++    u32("attention.indexer.key_length", 64u);
++    u32("attention.indexer.top_k", 16u);
++    u32("hyper_connection.count", 4u);
++    u32("hyper_connection.sinkhorn_iterations", 2u);
++    f32("hyper_connection.epsilon", 1e-6f);
++    u32("hash_layer_count", 0u);
++    f32("swiglu_clamp_exp", 10.0f);
++    u32("expert_count", 8u);
++    u32("expert_used_count", 2u);
++    u32("expert_shared_count", 1u);
++    u32("expert_feed_forward_length", 64u);
++    u32("expert_gating_func", static_cast<uint32_t>(LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS));
++    f32("expert_weights_scale", 1.5f);
++    bln("expert_weights_norm", true);
++
++    const uint32_t ple_layers[1] = { 1u };
++    const uint64_t ple_mult[3]   = { 76632096046245ull, 4839876093313ull, 35959672319349ull };
++    const uint64_t ple_offs[4]   = { 0ull, 101ull, 204ull, 311ull };
++    const uint64_t ple_primes[4] = { 101ull, 103ull, 107ull, 109ull };
++    std::vector<int32_t> token_map(n_vocab);
++    for (uint32_t i = 0; i < n_vocab; ++i) {
++        token_map[i] = static_cast<int32_t>(i % 61u);
++    }
++    gguf_set_arr_data(ctx.get(), arch_kv(arch, "ple.layers").c_str(), GGUF_TYPE_UINT32, ple_layers, 1u);
++    u32("ple.ngram_size", 3u);
++    u32("ple.heads_per_ngram", 2u);
++    u32("embedding_length_per_layer_input", 64u);
++    gguf_set_arr_data(ctx.get(), arch_kv(arch, "ple.layer_multipliers").c_str(), GGUF_TYPE_UINT64, ple_mult, 3u);
++    gguf_set_arr_data(ctx.get(), arch_kv(arch, "ple.head_offsets").c_str(), GGUF_TYPE_UINT64, ple_offs, 4u);
++    gguf_set_arr_data(ctx.get(), arch_kv(arch, "ple.head_vocab_sizes").c_str(), GGUF_TYPE_UINT64, ple_primes, 4u);
++    u32("engram.pad_token_id", 2u);
++    gguf_set_arr_data(ctx.get(), arch_kv(arch, "engram.token_map").c_str(), GGUF_TYPE_INT32, token_map.data(), token_map.size());
++
++    ggml_backend_dev_t devs[] = { nullptr };
++    llama_model_params mparams = llama_model_default_params();
++    mparams.n_gpu_layers = 0;
++    mparams.devices      = devs;
++    return llama_model_ptr(llama_model_init_from_user(ctx.get(), init_seeded_model_weights, nullptr, mparams));
++}
++
++inline llama_model_ptr make_tiny_hy_v4_flash_model(uint32_t n_vocab = 64u, uint32_t n_ctx = 256u) {
++    const char * arch = "hy_v4_flash";
++    gguf_context_ptr ctx(gguf_init_empty());
++    auto u32 = [&](const char * suffix, uint32_t v) { gguf_set_val_u32(ctx.get(), arch_kv(arch, suffix).c_str(), v); };
++    auto f32 = [&](const char * suffix, float v)    { gguf_set_val_f32(ctx.get(), arch_kv(arch, suffix).c_str(), v); };
++    auto bln = [&](const char * suffix, bool v)     { gguf_set_val_bool(ctx.get(), arch_kv(arch, suffix).c_str(), v); };
++
++    gguf_set_val_str(ctx.get(), "general.architecture", arch);
++    gguf_set_val_str(ctx.get(), "tokenizer.ggml.model", "no_vocab");
++    u32("vocab_size", n_vocab);
++    u32("context_length", n_ctx);
++    u32("embedding_length", 128u);
++    u32("block_count", 4u);
++    u32("leading_dense_block_count", 1u);
++    u32("feed_forward_length", 128u);
++    f32("attention.layer_norm_rms_epsilon", 1e-5f);
++
++    const uint32_t n_head_arr[4] = { 2u, 4u, 2u, 4u };
++    const uint32_t n_kv_arr[4]   = { 1u, 1u, 1u, 1u };
++    const uint32_t is_swa_arr[4] = { 0u, 1u, 0u, 1u };
++    const uint32_t idx_types[4]  = { 1u, 0u, 1u, 0u };
++    gguf_set_arr_data(ctx.get(), arch_kv(arch, "attention.head_count").c_str(), GGUF_TYPE_UINT32, n_head_arr, 4u);
++    gguf_set_arr_data(ctx.get(), arch_kv(arch, "attention.head_count_kv").c_str(), GGUF_TYPE_UINT32, n_kv_arr, 4u);
++    gguf_set_arr_data(ctx.get(), arch_kv(arch, "attention.sliding_window_pattern").c_str(), GGUF_TYPE_UINT32, is_swa_arr, 4u);
++    gguf_set_arr_data(ctx.get(), arch_kv(arch, "attention.indexer.types").c_str(), GGUF_TYPE_UINT32, idx_types, 4u);
++
++    u32("attention.q_lora_rank", 64u);
++    u32("attention.kv_lora_rank", 64u);
++    u32("attention.key_length", 128u);
++    u32("attention.value_length", 128u);
++    u32("attention.key_length_mla", 128u);
++    u32("attention.value_length_mla", 128u);
++    u32("rope.dimension_count", 64u);
++    f32("rope.freq_base", 10000000.0f);
++    f32("rope.freq_base_swa", 10000.0f);
++    u32("attention.sliding_window", 16u);
++
++    const uint32_t mrope_sec[4] = { 12u, 10u, 10u, 0u };
++    gguf_set_arr_data(ctx.get(), arch_kv(arch, "rope.dimension_sections").c_str(), GGUF_TYPE_UINT32, mrope_sec, 4u);
++
++    u32("attention.indexer.head_count", 2u);
++    u32("attention.indexer.key_length", 96u);
++    u32("attention.indexer.top_k", 32u);
++    u32("attention.indexer.kpool", 4u);
++    bln("attention.indexer.kpool_select_tail", true);
++
++    u32("hyper_connection.count", 4u);
++    f32("hyper_connection.epsilon", 1e-6f);
++    f32("hyper_connection.magnitude", 2.0f);
++
++    u32("expert_count", 8u);
++    u32("expert_used_count", 2u);
++    u32("expert_shared_count", 1u);
++    u32("expert_feed_forward_length", 64u);
++    u32("expert_latent_length", 64u);
++    u32("expert_gating_func", static_cast<uint32_t>(LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID));
++    f32("expert_weights_scale", 2.0f);
++    bln("expert_weights_norm", true);
++    f32("swiglu_clamp_exp", 10.0f);
++
++    ggml_backend_dev_t devs[] = { nullptr };
++    llama_model_params mparams = llama_model_default_params();
++    mparams.n_gpu_layers = 0;
++    mparams.devices      = devs;
++    return llama_model_ptr(llama_model_init_from_user(ctx.get(), init_seeded_model_weights, nullptr, mparams));
++}
++
++inline llama_context_params make_tiny_cpu_cparams(uint32_t n_ctx, uint32_t n_batch = 64u, uint32_t n_rs_seq = 0u) {
++    llama_context_params cparams = llama_context_default_params();
++    cparams.n_ctx           = n_ctx;
++    cparams.n_batch         = n_batch;
++    cparams.n_ubatch        = n_batch;
++    cparams.n_rs_seq        = n_rs_seq;
++    cparams.n_threads       = 2;
++    cparams.n_threads_batch = 2;
++    cparams.offload_kqv     = false;
++    cparams.op_offload      = false;
++    cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
++    return cparams;
++}
++
++inline std::vector<llama_token> make_deterministic_tokens(size_t count, uint32_t n_vocab, uint32_t seed = 7u) {
++    std::vector<llama_token> toks;
++    toks.reserve(count);
++    for (size_t i = 0; i < count; ++i) {
++        toks.push_back(static_cast<llama_token>((seed + i * 17u + i * i * 3u) % n_vocab));
++    }
++    return toks;
++}
++
++inline llama_token greedy_argmax_token(const float * logits, uint32_t n_vocab) {
++    uint32_t best = 0u;
++    for (uint32_t i = 1u; i < n_vocab; ++i) {
++        if (logits[i] > logits[best]) {
++            best = i;
++        }
++    }
++    return static_cast<llama_token>(best);
++}
++
++#endif
++
++}
 diff --git a/tests/chonk/test-chat-parser.cpp b/tests/chonk/test-chat-parser.cpp
 new file mode 100644
 index 0000000000000000000000000000000000000000..6d96162b9aa3ac40f7fa95e6347ff5208db461c3
@@ -94178,10 +95159,10 @@ index 0000000000000000000000000000000000000000..0cca068b1526520ac206afaf42888b80
 +}
 diff --git a/tests/chonk/test-chonk-cuda.cu b/tests/chonk/test-chonk-cuda.cu
 new file mode 100644
-index 0000000000000000000000000000000000000000..6a08b0767a98ec6307bfed5767bff4249a038518
+index 0000000000000000000000000000000000000000..ff2dce8e64cc8b9064466d5bd4c6b43fb3c3a13c
 --- /dev/null
 +++ b/tests/chonk/test-chonk-cuda.cu
-@@ -0,0 +1,965 @@
+@@ -0,0 +1,1338 @@
 +// CUDA parity tests of the chonk kernels. Exit code 77 means that no suite fits the device.
 +// Usage: test-chonk-cuda [--only indexer | --only gdp3 [exact|tf32|bf16] [--bench] | --only mxfp8 | --only lmhead2bit [--bench]]
 +// mxfp8 needs CUDA 12.8+ and 120a-real at build time, and compute capability 12.0 at run time.
@@ -94937,6 +95918,7 @@ index 0000000000000000000000000000000000000000..6a08b0767a98ec6307bfed5767bff424
 +} // namespace suite_mxfp8
 +
 +#include "ggml-chonk-lmhead.h"
++#include "chonk/ese-grouped-mmvq.cuh"
 +
 +extern "C" GGML_BACKEND_API cudaStream_t chonk_test_mmvq(ggml_backend_t backend, ggml_tensor * dst);
 +
@@ -95131,6 +96113,375 @@ index 0000000000000000000000000000000000000000..6a08b0767a98ec6307bfed5767bff424
 +}
 +} // namespace suite_lmhead
 +
++namespace suite_argmax {
++
++static int32_t cpu_argmax_ref(const float * row, int ncols) {
++    if (std::isnan(row[0])) {
++        return 0;
++    }
++    const float fmin = std::numeric_limits<float>::min();
++    double best_val = -std::numeric_limits<double>::infinity();
++    int32_t best_col = -1;
++    for (int col = 0; col < ncols; ++col) {
++        const float raw = row[col];
++        if (std::isnan(raw)) {
++            continue;
++        }
++        const double v = (std::fabs(raw) < fmin) ? 0.0 : static_cast<double>(raw);
++        if (v > best_val || (best_col < 0 && v == best_val)) {
++            best_val = v;
++            best_col = col;
++        }
++    }
++    return best_col;
++}
++
++static bool check_matrix(ggml_backend_t backend, const char * label, const std::vector<float> & data, int ncols, int nrows) {
++    GGML_ASSERT(data.size() == static_cast<size_t>(ncols) * static_cast<size_t>(nrows));
++    auto * ctx = ggml_init({ 4u << 20, nullptr, true });
++    auto * graph = ggml_new_graph(ctx);
++    auto * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ncols, nrows);
++    auto * out = ggml_argmax(ctx, x);
++    ggml_build_forward_expand(graph, out);
++    auto buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
++    GGML_ASSERT(buffer && ggml_backend_supports_op(backend, out));
++
++    ggml_backend_tensor_set(x, data.data(), 0, ggml_nbytes(x));
++    const bool computed = (ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
++    std::vector<int32_t> got(static_cast<size_t>(nrows), -999);
++    if (computed) {
++        ggml_backend_tensor_get(out, got.data(), 0, ggml_nbytes(out));
++    }
++    ggml_backend_buffer_free(buffer);
++    ggml_free(ctx);
++
++    if (!computed) {
++        return false;
++    }
++    bool ok = true;
++    for (int r = 0; r < nrows; ++r) {
++        const int32_t ref = cpu_argmax_ref(data.data() + static_cast<size_t>(r) * static_cast<size_t>(ncols), ncols);
++        if (got[static_cast<size_t>(r)] != ref) {
++            std::fprintf(stderr, "argmax %s ncols=%d row=%d got=%d ref=%d\n", label, ncols, r, got[static_cast<size_t>(r)], ref);
++            ok = false;
++        }
++    }
++    std::printf("argmax %s ncols=%d nrows=%d %s\n", label, ncols, nrows, ok ? "PASS" : "FAIL");
++    return ok;
++}
++
++static int run(int argc, char ** argv) {
++    (void) argv;
++    if (argc != 1) {
++        return 2;
++    }
++    if (!ggml_backend_cuda_get_device_count()) {
++        return chonk_test::skipped;
++    }
++    auto backend = ggml_backend_cuda_init(0);
++    if (!backend) {
++        return chonk_test::skipped;
++    }
++
++    bool ok = true;
++    std::mt19937 rng(20261226u);
++    std::normal_distribution<float> dist(0.0f, 3.0f);
++
++    for (int ncols : { 1, 31, 32, 33, 127, 1024, 1025, 4096, 65536 }) {
++        const int nrows = 4;
++        std::vector<float> rows(static_cast<size_t>(ncols) * static_cast<size_t>(nrows));
++        for (float & v : rows) {
++            v = dist(rng);
++        }
++        ok &= check_matrix(backend, "random", rows, ncols, nrows);
++    }
++
++    {
++        const int ncols = 2048;
++        const int nrows = 6;
++        std::vector<float> rows(static_cast<size_t>(ncols) * static_cast<size_t>(nrows), -1.0f);
++        auto row_ptr = [&](int r) { return rows.data() + static_cast<size_t>(r) * static_cast<size_t>(ncols); };
++
++        std::fill_n(row_ptr(0), ncols, 0.0f);
++        std::fill_n(row_ptr(1), ncols, -3.5f);
++        row_ptr(2)[17]   = -0.0f;
++        row_ptr(2)[1025] = +0.0f;
++        for (int c : { 31, 32, 33, 1023, 1024, 1025, 2047 }) {
++            row_ptr(3)[c] = 4.25f;
++        }
++        row_ptr(4)[0]    = 12345.0f;
++        row_ptr(4)[2047] = 12345.0f;
++        row_ptr(5)[2047] = 99.5f;
++        ok &= check_matrix(backend, "ties", rows, ncols, nrows);
++    }
++
++    {
++        const int ncols = 1025;
++        const int nrows = 4;
++        const float den = std::numeric_limits<float>::denorm_min();
++        const float fmin = std::numeric_limits<float>::min();
++        std::vector<float> rows(static_cast<size_t>(ncols) * static_cast<size_t>(nrows), -1.0f);
++        auto row_ptr = [&](int r) { return rows.data() + static_cast<size_t>(r) * static_cast<size_t>(ncols); };
++
++        row_ptr(0)[500] = den;
++        row_ptr(0)[777] = fmin;
++        row_ptr(1)[64]  = den;
++        row_ptr(1)[900] = den;
++        row_ptr(2)[100] = -fmin;
++        row_ptr(2)[800] = -den;
++        std::fill_n(row_ptr(3), ncols, -den);
++        ok &= check_matrix(backend, "subnormals", rows, ncols, nrows);
++    }
++
++    {
++        const int ncols = 1025;
++        const int nrows = 6;
++        const float fmax = std::numeric_limits<float>::max();
++        const float inf  = std::numeric_limits<float>::infinity();
++        const float nan  = std::numeric_limits<float>::quiet_NaN();
++        std::vector<float> rows(static_cast<size_t>(ncols) * static_cast<size_t>(nrows), -fmax);
++        auto row_ptr = [&](int r) { return rows.data() + static_cast<size_t>(r) * static_cast<size_t>(ncols); };
++
++        row_ptr(0)[1024] = fmax;
++        std::fill_n(row_ptr(1), ncols, -inf);
++        row_ptr(1)[513]  = -fmax;
++        std::fill_n(row_ptr(2), ncols, -inf);
++        std::fill_n(row_ptr(3), ncols, 0.0f);
++        row_ptr(3)[10]   = 10000.0f;
++        row_ptr(3)[999]  = inf;
++        std::fill_n(row_ptr(4), ncols, 0.0f);
++        row_ptr(4)[0]    = nan;
++        row_ptr(4)[10]   = 100.0f;
++        std::fill_n(row_ptr(5), ncols, 0.0f);
++        row_ptr(5)[5]    = 1.0f;
++        row_ptr(5)[10]   = nan;
++        row_ptr(5)[500]  = 2.0f;
++        ok &= check_matrix(backend, "outliers", rows, ncols, nrows);
++    }
++
++    ggml_backend_free(backend);
++    return ok ? 0 : 1;
++}
++
++}
++
++namespace suite_mm_small_k {
++
++static bool parse_mm_small_k_env(const char * val) {
++    return val != nullptr && std::strcmp(val, "1") == 0;
++}
++
++static bool check_shape(ggml_backend_t backend, int k, int m, int n) {
++    auto * ctx = ggml_init({ 4u << 20, nullptr, true });
++    auto * graph = ggml_new_graph(ctx);
++    auto * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, m);
++    auto * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
++    auto * y = ggml_mul_mat(ctx, a, b);
++    ggml_build_forward_expand(graph, y);
++    auto buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
++    GGML_ASSERT(buffer && ggml_backend_supports_op(backend, y));
++
++    std::mt19937 rng(static_cast<uint32_t>(k * 1009 + m * 37 + n));
++    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
++    std::vector<float> ha(static_cast<size_t>(k) * static_cast<size_t>(m));
++    std::vector<float> hb(static_cast<size_t>(k) * static_cast<size_t>(n));
++    for (float & v : ha) { v = dist(rng); }
++    for (float & v : hb) { v = dist(rng); }
++
++    ggml_backend_tensor_set(a, ha.data(), 0, ggml_nbytes(a));
++    ggml_backend_tensor_set(b, hb.data(), 0, ggml_nbytes(b));
++    const bool computed = (ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
++    std::vector<float> got(static_cast<size_t>(m) * static_cast<size_t>(n));
++    if (computed) {
++        ggml_backend_tensor_get(y, got.data(), 0, ggml_nbytes(y));
++    }
++    ggml_backend_buffer_free(buffer);
++    ggml_free(ctx);
++
++    if (!computed) {
++        return false;
++    }
++
++    double max_abs = 0.0;
++    double err_sq = 0.0;
++    double ref_sq = 0.0;
++    for (int col = 0; col < n; ++col) {
++        for (int row = 0; row < m; ++row) {
++            double acc = 0.0;
++            for (int kk = 0; kk < k; ++kk) {
++                acc += static_cast<double>(ha[static_cast<size_t>(row) * static_cast<size_t>(k) + static_cast<size_t>(kk)]) *
++                       static_cast<double>(hb[static_cast<size_t>(col) * static_cast<size_t>(k) + static_cast<size_t>(kk)]);
++            }
++            const float g = got[static_cast<size_t>(col) * static_cast<size_t>(m) + static_cast<size_t>(row)];
++            if (!std::isfinite(g)) {
++                return false;
++            }
++            const double diff = std::fabs(static_cast<double>(g) - acc);
++            max_abs = (std::max)(max_abs, diff);
++            err_sq += diff * diff;
++            ref_sq += acc * acc;
++        }
++    }
++    const double rel_l2 = ref_sq > 0.0 ? std::sqrt(err_sq / ref_sq) : max_abs;
++    const bool ok = (max_abs <= 2e-6) && (rel_l2 <= 2e-6);
++    std::printf("mm-small-k fallback K=%d M=%d N=%d max_abs=%.3e rel_l2=%.3e %s\n",
++            k, m, n, max_abs, rel_l2, ok ? "PASS" : "FAIL");
++    return ok;
++}
++
++static int run(int argc, char ** argv) {
++    (void) argv;
++    if (argc != 1) {
++        return 2;
++    }
++    GGML_ASSERT(!parse_mm_small_k_env(nullptr));
++    GGML_ASSERT(!parse_mm_small_k_env(""));
++    GGML_ASSERT(!parse_mm_small_k_env("0"));
++    GGML_ASSERT(!parse_mm_small_k_env("false"));
++    GGML_ASSERT(!parse_mm_small_k_env(std::getenv("CHONK_MM_SMALL_K")));
++
++    if (!ggml_backend_cuda_get_device_count()) {
++        return chonk_test::skipped;
++    }
++    auto backend = ggml_backend_cuda_init(0);
++    if (!backend) {
++        return chonk_test::skipped;
++    }
++
++    bool ok = true;
++    ok &= check_shape(backend, 3, 1, 256);
++    ok &= check_shape(backend, 3, 3, 256);
++    ok &= check_shape(backend, 1, 3, 256);
++    ok &= check_shape(backend, 4, 8, 128);
++    ggml_backend_free(backend);
++    return ok ? 0 : 1;
++}
++
++}
++
++namespace suite_ese_mmvq {
++
++static int run(int argc, char ** argv) {
++    (void) argv;
++    if (argc != 1) {
++        return 2;
++    }
++    GGML_ASSERT(!chonk_ese::ese_grouped_parse_env(nullptr));
++    GGML_ASSERT(!chonk_ese::ese_grouped_parse_env(""));
++    GGML_ASSERT(!chonk_ese::ese_grouped_parse_env("0"));
++    if (std::getenv("CHONK_ESE_GROUPED_MMVQ") == nullptr) {
++        GGML_ASSERT(!chonk_ese_flag_grouped_mmvq());
++    }
++    GGML_ASSERT(!chonk_ese::ese_grouped_parse_env(std::getenv("CHONK_ESE_GROUPED_MMVQ")));
++    GGML_ASSERT(chonk_ese::ese_grouped_can_dispatch(
++            true, GGML_TYPE_Q8_0, GGML_TYPE_F32, false, GGML_TYPE_Q8_0, 4, 4, 16, 1, 1, 32));
++
++    if (!ggml_backend_cuda_get_device_count()) {
++        return chonk_test::skipped;
++    }
++    auto backend = ggml_backend_cuda_init(0);
++    if (!backend) {
++        return chonk_test::skipped;
++    }
++
++    constexpr int k = 256;
++    constexpr int m = 64;
++    constexpr int n_expert = 16;
++    constexpr int k_used = 4;
++    constexpr int n_tok = 4;
++
++    auto * ctx = ggml_init({ 8u << 20, nullptr, true });
++    auto * graph = ggml_new_graph(ctx);
++    auto * as  = ggml_new_tensor_3d(ctx, GGML_TYPE_Q8_0, k, m, n_expert);
++    auto * b   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, 1, n_tok);
++    auto * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, k_used, n_tok);
++    auto * y   = ggml_mul_mat_id(ctx, as, b, ids);
++    ggml_build_forward_expand(graph, y);
++    auto buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
++    GGML_ASSERT(buffer && ggml_backend_supports_op(backend, y));
++
++    std::mt19937 rng(70707u);
++    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
++    std::vector<float> w_f32(static_cast<size_t>(k) * static_cast<size_t>(m) * static_cast<size_t>(n_expert));
++    for (float & v : w_f32) { v = dist(rng); }
++
++    std::vector<uint8_t> w_q8(ggml_nbytes(as));
++    GGML_ASSERT(ggml_quantize_chunk(GGML_TYPE_Q8_0, w_f32.data(), w_q8.data(), 0, m * n_expert, k, nullptr) == w_q8.size());
++
++    std::vector<float> w_deq(w_f32.size());
++    const ggml_type_traits * traits = ggml_get_type_traits(GGML_TYPE_Q8_0);
++    GGML_ASSERT(traits != nullptr && traits->to_float != nullptr);
++    traits->to_float(w_q8.data(), w_deq.data(), static_cast<int64_t>(w_deq.size()));
++
++    std::vector<float> hb(static_cast<size_t>(k) * static_cast<size_t>(n_tok));
++    for (float & v : hb) { v = dist(rng); }
++
++    std::vector<int32_t> hids = {
++        0, 3, 7, 15,
++        3, -1, 7, 12,
++        1, 3, 9, 15,
++        0, 2, 7, 11,
++    };
++
++    ggml_backend_tensor_set(as, w_q8.data(), 0, w_q8.size());
++    ggml_backend_tensor_set(b, hb.data(), 0, ggml_nbytes(b));
++    ggml_backend_tensor_set(ids, hids.data(), 0, ggml_nbytes(ids));
++
++    const bool computed = (ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
++    std::vector<float> got(static_cast<size_t>(m) * static_cast<size_t>(k_used) * static_cast<size_t>(n_tok));
++    if (computed) {
++        ggml_backend_tensor_get(y, got.data(), 0, ggml_nbytes(y));
++    }
++    ggml_backend_buffer_free(buffer);
++    ggml_free(ctx);
++    ggml_backend_free(backend);
++
++    if (!computed) {
++        return 1;
++    }
++
++    double max_abs = 0.0;
++    double err_sq = 0.0;
++    double ref_sq = 0.0;
++    bool masked_zero_ok = true;
++    for (int t = 0; t < n_tok; ++t) {
++        for (int s = 0; s < k_used; ++s) {
++            const int32_t eid = hids[static_cast<size_t>(t) * static_cast<size_t>(k_used) + static_cast<size_t>(s)];
++            for (int row = 0; row < m; ++row) {
++                const size_t out_idx = (static_cast<size_t>(t) * static_cast<size_t>(k_used) + static_cast<size_t>(s)) * static_cast<size_t>(m) + static_cast<size_t>(row);
++                const float g = got[out_idx];
++                if (!std::isfinite(g)) {
++                    return 1;
++                }
++                if (eid < 0) {
++                    if (g != 0.0f) {
++                        masked_zero_ok = false;
++                    }
++                    continue;
++                }
++                double acc = 0.0;
++                const size_t w_off = (static_cast<size_t>(eid) * static_cast<size_t>(m) + static_cast<size_t>(row)) * static_cast<size_t>(k);
++                const size_t b_off = static_cast<size_t>(t) * static_cast<size_t>(k);
++                for (int kk = 0; kk < k; ++kk) {
++                    acc += static_cast<double>(w_deq[w_off + static_cast<size_t>(kk)]) *
++                           static_cast<double>(hb[b_off + static_cast<size_t>(kk)]);
++                }
++                const double diff = std::fabs(static_cast<double>(g) - acc);
++                max_abs = (std::max)(max_abs, diff);
++                err_sq += diff * diff;
++                ref_sq += acc * acc;
++            }
++        }
++    }
++    const double rel_l2 = ref_sq > 0.0 ? std::sqrt(err_sq / ref_sq) : max_abs;
++    const bool ok = masked_zero_ok && (max_abs <= 5e-2) && (rel_l2 <= 5e-3);
++    std::printf("ese-mmvq fallback default-off max_abs=%.3e rel_l2=%.3e masked_zero=%d %s\n",
++            max_abs, rel_l2, masked_zero_ok ? 1 : 0, ok ? "PASS" : "FAIL");
++    return ok ? 0 : 1;
++}
++
++}
++
 +int main(int argc, char ** argv) {
 +    if (argc == 1) {
 +        // All suites share one backend environment, so set it before the first backend starts.
@@ -95144,6 +96495,9 @@ index 0000000000000000000000000000000000000000..6a08b0767a98ec6307bfed5767bff424
 +        { "indexer", suite_indexer::run },
 +        { "gdp3", suite_gdp3::run },
 +        { "mxfp8", suite_mxfp8::run },
++        { "argmax", suite_argmax::run },
++        { "mm-small-k", suite_mm_small_k::run },
++        { "ese-mmvq", suite_ese_mmvq::run },
 +    };
 +    return chonk_test::run_suites("test-chonk-cuda", suites, argc, argv);
 +}
@@ -104283,6 +105637,219 @@ index 0000000000000000000000000000000000000000..e72140a75116f868e45c1050bb0979fb
 +    test_mmproj();
 +    test_positions();
 +    test_radix_zero_alloc();
++}
+diff --git a/tests/chonk/test-chonk-kld-math.cpp b/tests/chonk/test-chonk-kld-math.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..401e06e1ec989eb213f0355e4cf991bb6262dc40
+--- /dev/null
++++ b/tests/chonk/test-chonk-kld-math.cpp
+@@ -0,0 +1,207 @@
++#include "chonk-tiny-fixtures.h"
++
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <limits>
++#include <string>
++#include <vector>
++
++#undef NDEBUG
++#include <cassert>
++
++namespace {
++
++static void test_identical_distributions() {
++    const std::vector<float> logits = { -2.5f, 0.0f, 1.25f, 3.5f, -0.75f, 2.0f };
++    double kl = -1.0;
++    bool top1 = false;
++    assert(chonk_test::compute_kl_fp64(logits.data(), logits.data(), logits.size(), &kl, &top1));
++    assert(kl == 0.0);
++    assert(top1);
++}
++
++static void test_analytic_distributions() {
++    const float ln3_f = std::log(3.0f);
++    const float p_75_25[2] = { 0.0f, -ln3_f };
++    const float q_25_75[2] = { -ln3_f, 0.0f };
++    double kl_75 = -1.0;
++    bool top1_75 = true;
++    assert(chonk_test::compute_kl_fp64(p_75_25, q_25_75, 2u, &kl_75, &top1_75));
++    assert(!top1_75);
++    const double d75 = static_cast<double>(ln3_f);
++    const double p0_exact = 1.0 / (1.0 + std::exp(-d75));
++    const double expected_75_from_f32 = (2.0 * p0_exact - 1.0) * d75;
++    assert(std::fabs(kl_75 - expected_75_from_f32) < 1e-12);
++    assert(std::fabs(kl_75 - 0.5 * std::log(3.0)) < 1e-6);
++
++    const float p2[2] = { 1.0f, 0.0f };
++    const float q2[2] = { 0.0f, 1.0f };
++    double kl2 = -1.0;
++    bool top1_2 = true;
++    assert(chonk_test::compute_kl_fp64(p2, q2, 2u, &kl2, &top1_2));
++    assert(!top1_2);
++    const double expected2 = std::tanh(0.5);
++    assert(std::fabs(kl2 - expected2) < 1e-12);
++
++    const float p4[4] = { 2.0f, 1.0f, 0.0f, -1.0f };
++    const float q4[4] = { 0.0f, 1.0f, 2.0f, -1.0f };
++    double kl4 = -1.0;
++    bool top1_4 = true;
++    assert(chonk_test::compute_kl_fp64(p4, q4, 4u, &kl4, &top1_4));
++    assert(!top1_4);
++    const double z4 = std::exp(2.0) + std::exp(1.0) + 1.0 + std::exp(-1.0);
++    const double expected4 = 2.0 * (std::exp(2.0) - 1.0) / z4;
++    assert(std::fabs(kl4 - expected4) < 1e-12);
++
++    const float p4_same_top[4] = { 3.0f, 1.0f, 0.0f, -1.0f };
++    const float q4_same_top[4] = { 3.0f, 0.0f, 1.0f, -1.0f };
++    double kl4_same = -1.0;
++    bool top1_same = false;
++    assert(chonk_test::compute_kl_fp64(p4_same_top, q4_same_top, 4u, &kl4_same, &top1_same));
++    assert(top1_same);
++    assert(kl4_same > 0.0);
++}
++
++static void test_shifted_logits_stability() {
++    const std::vector<float> ref  = { 1.5f, 0.25f, -0.5f, 2.0f, -1.25f, 0.75f, -0.25f, 0.0f };
++    const std::vector<float> cand = { 1.0f, 0.5f, -0.25f, 1.5f, -0.75f, 0.25f, 0.0f, -0.5f };
++
++    double kl_base = -1.0;
++    bool top1_base = false;
++    assert(chonk_test::compute_kl_fp64(ref.data(), cand.data(), ref.size(), &kl_base, &top1_base));
++    assert(kl_base > 0.0);
++    assert(top1_base);
++
++    const float shifts[4] = { 10000.0f, -10000.0f, 8192.0f, -8192.0f };
++    for (float s_ref : shifts) {
++        for (float s_cand : shifts) {
++            std::vector<float> r_shift(ref.size());
++            std::vector<float> c_shift(cand.size());
++            for (size_t i = 0; i < ref.size(); ++i) {
++                r_shift[i] = ref[i] + s_ref;
++                c_shift[i] = cand[i] + s_cand;
++            }
++            double kl_s = -1.0;
++            bool top1_s = false;
++            assert(chonk_test::compute_kl_fp64(r_shift.data(), c_shift.data(), ref.size(), &kl_s, &top1_s));
++            assert(top1_s == top1_base);
++            assert(std::fabs(kl_s - kl_base) < 1e-12);
++        }
++    }
++}
++
++static void test_swapped_tail_full_vocab_detection() {
++    constexpr size_t n_vocab = 4096u;
++    std::vector<float> ref(n_vocab, 0.0f);
++    std::vector<float> cand(n_vocab, 0.0f);
++
++    for (size_t i = 0; i < 64u; ++i) {
++        const float v = 2.0f - static_cast<float>(i) * 0.01f;
++        ref[i]  = v;
++        cand[i] = v;
++    }
++    for (size_t i = 64u; i < 2048u; ++i) {
++        ref[i]  = 0.0f;
++        cand[i] = -3.0f;
++    }
++    for (size_t i = 2048u; i < n_vocab; ++i) {
++        ref[i]  = -3.0f;
++        cand[i] = 0.0f;
++    }
++
++    double kl = -1.0;
++    bool top1 = false;
++    assert(chonk_test::compute_kl_fp64(ref.data(), cand.data(), n_vocab, &kl, &top1));
++    assert(top1);
++    assert(kl > 0.01);
++}
++
++static void test_invalid_logits_fail_closed() {
++    const float valid[4] = { 0.0f, 1.0f, -1.0f, 0.5f };
++    double kl = 123.0;
++    bool top1 = true;
++
++    assert(!chonk_test::compute_kl_fp64(valid, valid, 0u, &kl, &top1));
++    assert(!chonk_test::compute_kl_fp64(nullptr, valid, 4u, &kl, &top1));
++    assert(!chonk_test::compute_kl_fp64(valid, nullptr, 4u, &kl, &top1));
++    assert(!chonk_test::compute_kl_fp64(valid, valid, 4u, nullptr, &top1));
++
++    const float bad_vals[3] = {
++        std::numeric_limits<float>::quiet_NaN(),
++        std::numeric_limits<float>::infinity(),
++        -std::numeric_limits<float>::infinity(),
++    };
++    for (float bad : bad_vals) {
++        float bad_ref[4] = { 0.0f, 1.0f, bad, 0.5f };
++        float bad_cand[4] = { 0.0f, bad, -1.0f, 0.5f };
++        assert(!chonk_test::compute_kl_fp64(bad_ref, valid, 4u, &kl, &top1));
++        assert(!chonk_test::compute_kl_fp64(valid, bad_cand, 4u, &kl, &top1));
++    }
++}
++
++static void test_loop_detector() {
++    std::vector<int32_t> clean(512u);
++    for (size_t i = 0; i < clean.size(); ++i) {
++        clean[i] = static_cast<int32_t>(i * 73u + 19u);
++    }
++    const double clean_rate = chonk_test::compute_loop_rate(clean, 16u, 256u, 3u);
++    assert(clean_rate == 0.0);
++
++    std::vector<int32_t> cyclic(512u);
++    for (size_t i = 0; i < cyclic.size(); ++i) {
++        cyclic[i] = static_cast<int32_t>(1000u + (i % 16u));
++    }
++    const double cyclic_rate = chonk_test::compute_loop_rate(cyclic, 16u, 256u, 3u);
++    assert(cyclic_rate > 0.44);
++
++    std::vector<int32_t> half_loop(512u);
++    for (size_t i = 0; i < 224u; ++i) {
++        half_loop[i] = static_cast<int32_t>(i * 31u + 5u);
++    }
++    for (size_t i = 224u; i < 512u; ++i) {
++        half_loop[i] = static_cast<int32_t>(500u + ((i - 224u) % 16u));
++    }
++    const double half_rate = chonk_test::compute_loop_rate(half_loop, 16u, 256u, 3u);
++    assert(half_rate > 0.44 && half_rate < 0.55);
++
++    std::vector<int32_t> short_seq = { 1, 2, 3, 4 };
++    assert(chonk_test::compute_loop_rate(short_seq, 16u, 256u, 3u) == 0.0);
++}
++
++static void test_sha256_known_vectors() {
++    assert(chonk_test::sha256_hex("", 0u) ==
++           "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
++    assert(chonk_test::sha256_hex("abc", 3u) ==
++           "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
++    const char * msg_56 = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
++    assert(chonk_test::sha256_hex(msg_56, 56u) ==
++           "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
++
++    std::vector<int32_t> toks(64u);
++    for (size_t i = 0; i < toks.size(); ++i) {
++        toks[i] = static_cast<int32_t>(i * 13u + 7u);
++    }
++    const std::string h1 = chonk_test::sha256_tokens_hex(toks);
++    const std::string h2 = chonk_test::sha256_tokens_hex(toks);
++    assert(h1.size() == 64u);
++    assert(h1 == h2);
++
++    toks[63u] ^= 1;
++    const std::string h3 = chonk_test::sha256_tokens_hex(toks);
++    assert(h3 != h1);
++}
++
++}
++
++int main() {
++    test_identical_distributions();
++    test_analytic_distributions();
++    test_shifted_logits_stability();
++    test_swapped_tail_full_vocab_detection();
++    test_invalid_logits_fail_closed();
++    test_loop_detector();
++    test_sha256_known_vectors();
++    std::printf("test-chonk-kld-math: ALL PASSED\n");
++    return 0;
 +}
 diff --git a/tests/chonk/test-chonk-lane2.cpp b/tests/chonk/test-chonk-lane2.cpp
 new file mode 100644
@@ -114704,6 +116271,736 @@ index 0000000000000000000000000000000000000000..fe3668c345ff9ffb1e575b4bee8e14f3
 +        return 1;
 +    }
 +    std::printf("test-chonk-suffix-anchor: ALL TESTS PASSED\n");
++    return 0;
++}
+diff --git a/tests/chonk/test-chonk-tiny-moe-sha.cpp b/tests/chonk/test-chonk-tiny-moe-sha.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..3aef9ce7873579df31f27861cf3d0145f12f5a18
+--- /dev/null
++++ b/tests/chonk/test-chonk-tiny-moe-sha.cpp
+@@ -0,0 +1,200 @@
++#define CHONK_TINY_FIXTURES_WITH_LLAMA
++#include "chonk-tiny-fixtures.h"
++
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <set>
++#include <string>
++#include <vector>
++
++#undef NDEBUG
++#include <cassert>
++
++namespace {
++
++struct MoeRoutingObserver {
++    uint32_t          n_expert = 0u;
++    uint64_t          n_moe_dispatches = 0ull;
++    std::set<int32_t> distinct_experts;
++};
++
++static bool observe_moe_routing_cb(ggml_tensor * t, bool ask, void * ud) {
++    if (ask) {
++        return t->op == GGML_OP_MUL_MAT_ID;
++    }
++    if (t->op != GGML_OP_MUL_MAT_ID) {
++        return true;
++    }
++    auto * obs = static_cast<MoeRoutingObserver *>(ud);
++    ++obs->n_moe_dispatches;
++
++    const ggml_tensor * ids_t = t->src[2];
++    if (ids_t != nullptr && ids_t->type == GGML_TYPE_I32 && ggml_is_contiguous(ids_t)) {
++        const size_t n_ids = static_cast<size_t>(ggml_nelements(ids_t));
++        std::vector<int32_t> ids(n_ids);
++        ggml_backend_tensor_get(ids_t, ids.data(), 0u, n_ids * sizeof(int32_t));
++        for (int32_t eid : ids) {
++            if (eid >= 0) {
++                assert(static_cast<uint32_t>(eid) < obs->n_expert);
++                obs->distinct_experts.insert(eid);
++            }
++        }
++    }
++    return true;
++}
++
++struct GreedyRunResult {
++    std::vector<int32_t> tokens;
++    std::vector<float>   logits;
++    std::string          tokens_sha256;
++    std::string          logits_sha256;
++    uint64_t             n_moe_dispatches = 0ull;
++    size_t               n_distinct_experts = 0u;
++};
++
++static GreedyRunResult run_greedy_64(
++        llama_model *                    model,
++        const std::vector<llama_token> & prompt,
++        uint32_t                         n_vocab,
++        uint32_t                         n_ctx,
++        uint32_t                         n_expert,
++        bool                             observe_routing) {
++    constexpr size_t kDecodeSteps = 64u;
++    MoeRoutingObserver obs;
++    obs.n_expert = n_expert;
++
++    llama_context_params cparams = chonk_test::make_tiny_cpu_cparams(n_ctx, 64u, 0u);
++    if (observe_routing) {
++        cparams.cb_eval           = observe_moe_routing_cb;
++        cparams.cb_eval_user_data = &obs;
++    }
++
++    llama_context_ptr ctx(llama_init_from_model(model, cparams));
++    assert(ctx != nullptr);
++    llama_batch_ext_ptr batch(llama_batch_ext_init(ctx.get()));
++    assert(batch != nullptr);
++
++    llama_batch_ext_clear(batch.get());
++    llama_pos pos = 0;
++    for (size_t i = 0; i < prompt.size(); ++i) {
++        const int32_t idx = llama_batch_ext_add_token(batch.get(), 0, prompt[i]);
++        assert(idx >= 0);
++        assert(llama_batch_ext_set_pos(batch.get(), idx, &pos));
++        ++pos;
++        assert(llama_batch_ext_set_output_logits(batch.get(), idx, i + 1u == prompt.size()));
++    }
++    assert(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
++
++    GreedyRunResult res;
++    res.tokens.reserve(kDecodeSteps);
++    res.logits.reserve(kDecodeSteps * static_cast<size_t>(n_vocab));
++
++    const float * first_logits = llama_get_logits_ith(ctx.get(), -1);
++    assert(first_logits != nullptr);
++    for (uint32_t v = 0; v < n_vocab; ++v) {
++        assert(std::isfinite(first_logits[v]));
++    }
++    res.logits.insert(res.logits.end(), first_logits, first_logits + n_vocab);
++    llama_token cur_tok = chonk_test::greedy_argmax_token(first_logits, n_vocab);
++    res.tokens.push_back(static_cast<int32_t>(cur_tok));
++
++    for (size_t step = 1u; step < kDecodeSteps; ++step) {
++        llama_batch_ext_clear(batch.get());
++        const int32_t idx = llama_batch_ext_add_token(batch.get(), 0, cur_tok);
++        assert(idx >= 0);
++        assert(llama_batch_ext_set_pos(batch.get(), idx, &pos));
++        ++pos;
++        assert(llama_batch_ext_set_output_logits(batch.get(), idx, true));
++        assert(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
++
++        const float * step_logits = llama_get_logits_ith(ctx.get(), 0);
++        assert(step_logits != nullptr);
++        for (uint32_t v = 0; v < n_vocab; ++v) {
++            assert(std::isfinite(step_logits[v]));
++        }
++        res.logits.insert(res.logits.end(), step_logits, step_logits + n_vocab);
++        cur_tok = chonk_test::greedy_argmax_token(step_logits, n_vocab);
++        res.tokens.push_back(static_cast<int32_t>(cur_tok));
++    }
++
++    res.tokens_sha256      = chonk_test::sha256_tokens_hex(res.tokens);
++    res.logits_sha256      = chonk_test::sha256_floats_hex(res.logits);
++    res.n_moe_dispatches   = obs.n_moe_dispatches;
++    res.n_distinct_experts = obs.distinct_experts.size();
++    return res;
++}
++
++static void verify_arch_fixture(
++        const char *    arch_label,
++        llama_model_ptr model,
++        uint32_t        n_vocab,
++        uint32_t        n_ctx,
++        uint32_t        n_expert,
++        uint32_t        seed) {
++    assert(model != nullptr);
++    const std::vector<llama_token> prompt = chonk_test::make_deterministic_tokens(8u, n_vocab, seed);
++
++    const GreedyRunResult run_a = run_greedy_64(model.get(), prompt, n_vocab, n_ctx, n_expert, true);
++    const GreedyRunResult run_b = run_greedy_64(model.get(), prompt, n_vocab, n_ctx, n_expert, false);
++
++    assert(run_a.tokens.size() == 64u);
++    assert(run_b.tokens.size() == 64u);
++    assert(run_a.tokens == run_b.tokens);
++    assert(run_a.tokens_sha256 == run_b.tokens_sha256);
++    assert(run_a.logits_sha256 == run_b.logits_sha256);
++    assert(run_a.n_moe_dispatches >= 64ull);
++    assert(run_a.n_distinct_experts >= 2u);
++
++    double max_kl = 0.0;
++    for (size_t step = 0u; step < 64u; ++step) {
++        const float * la = run_a.logits.data() + step * static_cast<size_t>(n_vocab);
++        const float * lb = run_b.logits.data() + step * static_cast<size_t>(n_vocab);
++        double kl = -1.0;
++        bool top1 = false;
++        assert(chonk_test::compute_kl_fp64(la, lb, n_vocab, &kl, &top1));
++        assert(top1);
++        assert(kl == 0.0);
++        if (kl > max_kl) {
++            max_kl = kl;
++        }
++    }
++
++    const double loop_rate = chonk_test::compute_loop_rate(run_a.tokens);
++    assert(std::isfinite(loop_rate) && loop_rate >= 0.0 && loop_rate <= 1.0);
++
++    std::printf(
++            "tiny-moe-sha[%s]: 64/64 exact sha=%.16s max_kld=%.1e moe_dispatches=%llu distinct_experts=%zu/%u\n",
++            arch_label,
++            run_a.tokens_sha256.c_str(),
++            max_kl,
++            static_cast<unsigned long long>(run_a.n_moe_dispatches),
++            run_a.n_distinct_experts,
++            n_expert);
++}
++
++}
++
++int main() {
++    llama_backend_init();
++
++    {
++        chonk_test::TinyBailing3Config cfg;
++        cfg.n_vocab             = 64u;
++        cfg.n_ctx               = 256u;
++        cfg.use_indexer         = true;
++        cfg.indexer_top_k       = 16u;
++        cfg.indexer_kpool       = 4u;
++        cfg.indexer_select_tail = true;
++        verify_arch_fixture("bailingmoe3", chonk_test::make_tiny_bailing3_model(cfg), cfg.n_vocab, cfg.n_ctx, cfg.n_expert, 11u);
++    }
++
++    verify_arch_fixture("nemochonk", chonk_test::make_tiny_nemochonk_model(64u, 256u), 64u, 256u, 4u, 17u);
++    verify_arch_fixture("glm-loop", chonk_test::make_tiny_glm_loop_model(64u, 256u), 64u, 256u, 4u, 23u);
++    verify_arch_fixture("deepseek41", chonk_test::make_tiny_deepseek41_model(64u, 256u), 64u, 256u, 8u, 29u);
++    verify_arch_fixture("hy_v4_flash", chonk_test::make_tiny_hy_v4_flash_model(64u, 256u), 64u, 256u, 8u, 37u);
++
++    llama_backend_free();
++    std::printf("test-chonk-tiny-moe-sha: ALL PASSED\n");
++    return 0;
++}
+diff --git a/tests/chonk/test-chonk-trajectory.cpp b/tests/chonk/test-chonk-trajectory.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..1ed29842b874331833f3957de46f16b3db389710
+--- /dev/null
++++ b/tests/chonk/test-chonk-trajectory.cpp
+@@ -0,0 +1,518 @@
++#define CHONK_TINY_FIXTURES_WITH_LLAMA
++#include "chonk-tiny-fixtures.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <vector>
++
++#undef NDEBUG
++#include <cassert>
++
++namespace {
++
++static void set_env_portable(const char * name, const char * value) {
++#ifdef _WIN32
++    assert(_putenv_s(name, value != nullptr ? value : "") == 0);
++#else
++    if (value != nullptr && value[0] != '\0') {
++        assert(setenv(name, value, 1) == 0);
++    } else {
++        assert(unsetenv(name) == 0);
++    }
++#endif
++}
++
++static float max_abs_diff(const std::vector<float> & a, const std::vector<float> & b) {
++    assert(a.size() == b.size() && !a.empty());
++    float d = 0.0f;
++    for (size_t i = 0; i < a.size(); ++i) {
++        d = (std::max)(d, std::fabs(a[i] - b[i]));
++    }
++    return d;
++}
++
++static std::vector<float> eval_batch_logits(
++        llama_context *                  ctx,
++        llama_batch_ext *                batch,
++        const std::vector<llama_token> & toks,
++        llama_pos                        start_pos,
++        uint32_t                         n_vocab,
++        bool                             all_logits) {
++    assert(!toks.empty());
++    llama_batch_ext_clear(batch);
++    llama_pos pos = start_pos;
++    for (size_t i = 0; i < toks.size(); ++i) {
++        const int32_t idx = llama_batch_ext_add_token(batch, 0, toks[i]);
++        assert(idx >= 0);
++        assert(llama_batch_ext_set_pos(batch, idx, &pos));
++        ++pos;
++        const bool want = all_logits || (i + 1u == toks.size());
++        assert(llama_batch_ext_set_output_logits(batch, idx, want));
++    }
++    assert(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) == 0);
++
++    const size_t n_out = all_logits ? toks.size() : 1u;
++    std::vector<float> out;
++    out.reserve(n_out * static_cast<size_t>(n_vocab));
++    for (size_t i = 0; i < n_out; ++i) {
++        const int32_t row = all_logits ? static_cast<int32_t>(i) : -1;
++        const float * logits = llama_get_logits_ith(ctx, row);
++        assert(logits != nullptr);
++        for (uint32_t v = 0; v < n_vocab; ++v) {
++            assert(std::isfinite(logits[v]));
++        }
++        out.insert(out.end(), logits, logits + n_vocab);
++    }
++    return out;
++}
++
++static std::vector<float> fresh_serial_recompute(
++        llama_model *                    model,
++        const std::vector<llama_token> & prefix,
++        const std::vector<llama_token> & tail_steps,
++        uint32_t                         n_vocab,
++        uint32_t                         n_ctx) {
++    llama_context_params cparams = chonk_test::make_tiny_cpu_cparams(n_ctx, 64u, 0u);
++    llama_context_ptr ctx(llama_init_from_model(model, cparams));
++    assert(ctx != nullptr);
++    llama_batch_ext_ptr batch(llama_batch_ext_init(ctx.get()));
++    assert(batch != nullptr);
++
++    llama_pos pos = 0;
++    for (size_t off = 0; off < prefix.size(); off += cparams.n_batch) {
++        const size_t chunk = (std::min)(prefix.size() - off, static_cast<size_t>(cparams.n_batch));
++        std::vector<llama_token> slice(prefix.begin() + static_cast<std::ptrdiff_t>(off),
++                                       prefix.begin() + static_cast<std::ptrdiff_t>(off + chunk));
++        (void) eval_batch_logits(ctx.get(), batch.get(), slice, pos, n_vocab, false);
++        pos += static_cast<llama_pos>(chunk);
++    }
++
++    std::vector<float> out;
++    out.reserve(tail_steps.size() * static_cast<size_t>(n_vocab));
++    for (llama_token tok : tail_steps) {
++        const std::vector<float> step_logits = eval_batch_logits(ctx.get(), batch.get(), { tok }, pos, n_vocab, true);
++        ++pos;
++        out.insert(out.end(), step_logits.begin(), step_logits.end());
++    }
++    return out;
++}
++
++static void assert_logits_parity(
++        const std::vector<float> & ref,
++        const std::vector<float> & cand,
++        uint32_t                   n_vocab,
++        float                      max_diff_tol,
++        double                     max_kl_tol = 1e-8) {
++    assert(ref.size() == cand.size() && ref.size() % n_vocab == 0u);
++    const float diff = max_abs_diff(ref, cand);
++    if (!(diff < max_diff_tol)) {
++        std::fprintf(stderr, "assert_logits_parity: max_abs_diff=%.9g >= tol=%.9g\n", diff, max_diff_tol);
++    }
++    assert(diff < max_diff_tol);
++
++    const size_t n_rows = ref.size() / n_vocab;
++    for (size_t r = 0; r < n_rows; ++r) {
++        const float * rp = ref.data() + r * n_vocab;
++        const float * cp = cand.data() + r * n_vocab;
++        double kl = -1.0;
++        bool top1 = false;
++        assert(chonk_test::compute_kl_fp64(rp, cp, n_vocab, &kl, &top1));
++        assert(top1);
++        if (!(kl < max_kl_tol)) {
++            std::fprintf(stderr, "assert_logits_parity: row=%zu kl=%.9g >= tol=%.9g\n", r, kl, max_kl_tol);
++        }
++        assert(kl < max_kl_tol);
++        assert(chonk_test::greedy_argmax_token(rp, n_vocab) ==
++               chonk_test::greedy_argmax_token(cp, n_vocab));
++    }
++}
++
++static void test_bailing3_csa_residue_rollback_parity() {
++    chonk_test::TinyBailing3Config cfg;
++    cfg.n_vocab             = 64u;
++    cfg.n_ctx               = 512u;
++    cfg.use_indexer         = true;
++    cfg.indexer_top_k       = 16u;
++    cfg.indexer_kpool       = 4u;
++    cfg.indexer_select_tail = true;
++
++    llama_model_ptr model = chonk_test::make_tiny_bailing3_model(cfg);
++    assert(model != nullptr);
++
++    const std::vector<llama_token> stream = chonk_test::make_deterministic_tokens(48u, cfg.n_vocab, 13u);
++
++    for (uint32_t residue = 0u; residue < 4u; ++residue) {
++        const uint32_t cut = 20u + residue;
++        assert(cut % 4u == residue);
++
++        const std::vector<llama_token> committed_prefix(stream.begin(), stream.begin() + static_cast<std::ptrdiff_t>(cut));
++        const std::vector<llama_token> next_steps = {
++            stream[cut],
++            stream[cut + 1u],
++        };
++        const std::vector<float> ref_logits = fresh_serial_recompute(
++                model.get(), committed_prefix, next_steps, cfg.n_vocab, cfg.n_ctx);
++
++        for (uint32_t n_reject = 0u; n_reject <= 4u; ++n_reject) {
++            llama_context_params cparams = chonk_test::make_tiny_cpu_cparams(cfg.n_ctx, 64u, 8u);
++            llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
++            assert(ctx != nullptr);
++            llama_batch_ext_ptr batch(llama_batch_ext_init(ctx.get()));
++            assert(batch != nullptr);
++
++            const std::vector<llama_token> base_prefix(
++                    stream.begin(), stream.begin() + static_cast<std::ptrdiff_t>(cut - 1u));
++            (void) eval_batch_logits(ctx.get(), batch.get(), base_prefix, 0, cfg.n_vocab, false);
++
++            std::vector<llama_token> spec_batch;
++            spec_batch.reserve(1u + n_reject);
++            spec_batch.push_back(stream[cut - 1u]);
++            for (uint32_t r = 0u; r < n_reject; ++r) {
++                const llama_token wrong_tok = static_cast<llama_token>(
++                        (stream[cut + r] + 19u + 7u * r + residue) % cfg.n_vocab);
++                spec_batch.push_back(wrong_tok);
++            }
++            (void) eval_batch_logits(
++                    ctx.get(),
++                    batch.get(),
++                    spec_batch,
++                    static_cast<llama_pos>(cut - 1u),
++                    cfg.n_vocab,
++                    true);
++
++            assert(llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, static_cast<llama_pos>(cut), -1));
++
++            std::vector<float> cand_logits;
++            cand_logits.reserve(next_steps.size() * static_cast<size_t>(cfg.n_vocab));
++            llama_pos pos = static_cast<llama_pos>(cut);
++            for (llama_token tok : next_steps) {
++                const std::vector<float> step = eval_batch_logits(
++                        ctx.get(), batch.get(), { tok }, pos, cfg.n_vocab, true);
++                ++pos;
++                cand_logits.insert(cand_logits.end(), step.begin(), step.end());
++            }
++
++            assert_logits_parity(ref_logits, cand_logits, cfg.n_vocab, 1e-5f);
++        }
++    }
++
++    std::printf("test_bailing3_csa_residue_rollback_parity: OK (residues 0..3 x rejects 0..4)\n");
++}
++
++static void run_alternating_widths_for_model(
++        const char *  label,
++        llama_model * model,
++        uint32_t      n_vocab,
++        uint32_t      n_ctx,
++        bool          multi_shape_cache,
++        float         max_diff_tol = 1e-5f,
++        double        max_kl_tol   = 1e-8) {
++    set_env_portable("CHONK_MULTI_SHAPE_GF_CACHE", multi_shape_cache ? "1" : "0");
++
++    struct RoundSpec {
++        uint32_t width;
++        uint32_t reject;
++    };
++    const RoundSpec rounds[7] = {
++        { 1u, 0u },
++        { 3u, 2u },
++        { 2u, 1u },
++        { 1u, 0u },
++        { 3u, 1u },
++        { 2u, 0u },
++        { 1u, 0u },
++    };
++
++    const std::vector<llama_token> initial = chonk_test::make_deterministic_tokens(20u, n_vocab, 23u);
++    std::vector<llama_token> committed = initial;
++
++    llama_context_params cparams = chonk_test::make_tiny_cpu_cparams(n_ctx, 64u, 8u);
++    llama_context_ptr ctx(llama_init_from_model(model, cparams));
++    assert(ctx != nullptr);
++    llama_batch_ext_ptr batch(llama_batch_ext_init(ctx.get()));
++    assert(batch != nullptr);
++
++    (void) eval_batch_logits(ctx.get(), batch.get(), initial, 0, n_vocab, false);
++    llama_pos pos = static_cast<llama_pos>(initial.size());
++
++    std::vector<float> replay_committed_logits;
++    for (size_t ri = 0; ri < 7u; ++ri) {
++        const RoundSpec & rd = rounds[ri];
++        assert(rd.reject < rd.width);
++        const uint32_t keep = rd.width - rd.reject;
++
++        std::vector<llama_token> step_toks;
++        step_toks.reserve(rd.width);
++        for (uint32_t i = 0; i < rd.width; ++i) {
++            const llama_token tok = static_cast<llama_token>(
++                    (41u + ri * 11u + i * 19u + (multi_shape_cache ? 5u : 0u)) % n_vocab);
++            step_toks.push_back(tok);
++        }
++
++        const std::vector<float> round_logits = eval_batch_logits(
++                ctx.get(), batch.get(), step_toks, pos, n_vocab, true);
++        for (uint32_t i = 0; i < keep; ++i) {
++            committed.push_back(step_toks[i]);
++            replay_committed_logits.insert(
++                    replay_committed_logits.end(),
++                    round_logits.begin() + static_cast<std::ptrdiff_t>(i * n_vocab),
++                    round_logits.begin() + static_cast<std::ptrdiff_t>((i + 1u) * n_vocab));
++        }
++
++        pos += static_cast<llama_pos>(keep);
++        if (rd.reject > 0u) {
++            assert(llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, pos, -1));
++        }
++    }
++
++    const llama_token final_probe = static_cast<llama_token>((committed.back() + 9u) % n_vocab);
++    const std::vector<float> final_replay = eval_batch_logits(
++            ctx.get(), batch.get(), { final_probe }, pos, n_vocab, true);
++
++    set_env_portable("CHONK_MULTI_SHAPE_GF_CACHE", "0");
++
++    const std::vector<llama_token> tail_committed(
++            committed.begin() + static_cast<std::ptrdiff_t>(initial.size()), committed.end());
++    std::vector<llama_token> full_tail = tail_committed;
++    full_tail.push_back(final_probe);
++
++    const std::vector<float> ref_all = fresh_serial_recompute(model, initial, full_tail, n_vocab, n_ctx);
++
++    std::vector<float> cand_all = replay_committed_logits;
++    cand_all.insert(cand_all.end(), final_replay.begin(), final_replay.end());
++
++    assert_logits_parity(ref_all, cand_all, n_vocab, max_diff_tol, max_kl_tol);
++    std::printf("test_alternating_widths[%s, gf_cache=%d]: OK\n", label, multi_shape_cache ? 1 : 0);
++}
++
++static void test_nemochonk_padded_failed_rewind() {
++    set_env_portable("CHONK_TURBO", "0");
++    set_env_portable("LLAMA_NEMOCHONK_GDP3", "0");
++    set_env_portable("CHONK_MULTI_SHAPE_GF_CACHE", "0");
++
++    const uint32_t n_vocab = 64u;
++    const uint32_t n_ctx   = 256u;
++    llama_model_ptr nemo = chonk_test::make_tiny_nemochonk_model(n_vocab, n_ctx);
++    assert(nemo != nullptr);
++
++    llama_context_params cparams = chonk_test::make_tiny_cpu_cparams(n_ctx, 64u, 8u);
++    llama_context_ptr ctx(llama_init_from_model(nemo.get(), cparams));
++    assert(ctx != nullptr);
++    assert(llama_n_rs_seq(ctx.get()) == 0u);
++
++    llama_batch_ext_ptr batch(llama_batch_ext_init(ctx.get()));
++    assert(batch != nullptr);
++
++    const std::vector<llama_token> initial = chonk_test::make_deterministic_tokens(20u, n_vocab, 23u);
++    (void) eval_batch_logits(ctx.get(), batch.get(), initial, 0, n_vocab, false);
++
++    const std::vector<llama_token> spec = {
++        static_cast<llama_token>(5u),
++        static_cast<llama_token>(17u),
++        static_cast<llama_token>(29u),
++    };
++    const std::vector<float> spec_logits = eval_batch_logits(
++            ctx.get(), batch.get(), spec, static_cast<llama_pos>(initial.size()), n_vocab, true);
++    assert(spec_logits.size() == spec.size() * static_cast<size_t>(n_vocab));
++
++    assert(!llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, static_cast<llama_pos>(initial.size() + 1u), -1));
++    assert(llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, -1, -1));
++
++    std::vector<llama_token> committed = initial;
++    committed.push_back(spec[0]);
++    (void) eval_batch_logits(ctx.get(), batch.get(), committed, 0, n_vocab, false);
++
++    const llama_token probe = static_cast<llama_token>((committed.back() + 9u) % n_vocab);
++    const std::vector<float> recovered = eval_batch_logits(
++            ctx.get(), batch.get(), { probe }, static_cast<llama_pos>(committed.size()), n_vocab, true);
++
++    const std::vector<float> ref = fresh_serial_recompute(
++            nemo.get(), initial, { spec[0], probe }, n_vocab, n_ctx);
++    const std::vector<float> ref_probe(
++            ref.begin() + static_cast<std::ptrdiff_t>(n_vocab), ref.end());
++
++    assert_logits_parity(ref_probe, recovered, n_vocab, 1e-4f, 1e-6);
++    std::printf("test_nemochonk_padded_failed_rewind: OK\n");
++}
++
++static void test_alternating_replay_widths() {
++    chonk_test::TinyBailing3Config cfg;
++    cfg.n_vocab             = 64u;
++    cfg.n_ctx               = 512u;
++    cfg.use_indexer         = true;
++    cfg.indexer_top_k       = 16u;
++    cfg.indexer_kpool       = 4u;
++    cfg.indexer_select_tail = true;
++
++    llama_model_ptr bailing = chonk_test::make_tiny_bailing3_model(cfg);
++    assert(bailing != nullptr);
++    run_alternating_widths_for_model("bailingmoe3", bailing.get(), cfg.n_vocab, cfg.n_ctx, false, 1e-5f, 1e-8);
++    run_alternating_widths_for_model("bailingmoe3", bailing.get(), cfg.n_vocab, cfg.n_ctx, true, 1e-5f, 1e-8);
++
++    llama_model_ptr ds41 = chonk_test::make_tiny_deepseek41_model(64u, 256u);
++    assert(ds41 != nullptr);
++    run_alternating_widths_for_model("deepseek41", ds41.get(), 64u, 256u, false, 1e-4f, 1e-6);
++    run_alternating_widths_for_model("deepseek41", ds41.get(), 64u, 256u, true, 1e-4f, 1e-6);
++
++    llama_model_ptr hy = chonk_test::make_tiny_hy_v4_flash_model(64u, 256u);
++    assert(hy != nullptr);
++    run_alternating_widths_for_model("hy_v4_flash", hy.get(), 64u, 256u, false, 1e-4f, 1e-6);
++    run_alternating_widths_for_model("hy_v4_flash", hy.get(), 64u, 256u, true, 1e-4f, 1e-6);
++
++    test_nemochonk_padded_failed_rewind();
++}
++
++static chonk_test::LiveStateSnapshot make_reference_live_state(uint32_t committed_pos) {
++    chonk_test::LiveStateSnapshot snap;
++    snap.committed_pos     = committed_pos;
++    snap.opaque_arena_addr = 0x7f0012340000ull;
++    snap.dead_padding      = { 0xdeu, 0xadu, 0xbeu, 0xefu, 0x11u, 0x22u };
++
++    for (uint32_t layer = 27u; layer <= 53u; ++layer) {
++        for (uint32_t page = 0u; page < 4u; ++page) {
++            chonk_test::StatePage sp;
++            sp.layer_id = layer;
++            sp.page_id  = page;
++            sp.values   = {
++                static_cast<float>(layer) * 0.125f + static_cast<float>(page),
++                -0.25f * static_cast<float>(committed_pos) + static_cast<float>(page),
++                0.5f * static_cast<float>(layer - 27u),
++                1.0f,
++            };
++            snap.kv_swa_pages.push_back(std::move(sp));
++        }
++    }
++
++    for (uint32_t layer = 0u; layer < 4u; ++layer) {
++        chonk_test::StatePage conv;
++        conv.layer_id = layer;
++        conv.page_id  = 0u;
++        conv.values   = { 0.1f + 0.01f * static_cast<float>(layer), -0.2f, 0.3f, -0.4f };
++        snap.kda_conv_history.push_back(std::move(conv));
++    }
++
++    for (uint32_t residue = 0u; residue < 4u; ++residue) {
++        chonk_test::StatePage pool;
++        pool.layer_id = 3u;
++        pool.page_id  = residue;
++        pool.values   = {
++            static_cast<float>(residue + 1u) * 0.25f,
++            static_cast<float>(committed_pos % 4u),
++            -0.75f,
++        };
++        snap.csa_pool_groups.push_back(std::move(pool));
++    }
++
++    for (uint32_t row = 0u; row < 4u; ++row) {
++        chonk_test::StatePage eng;
++        eng.layer_id = 1u;
++        eng.page_id  = row;
++        eng.values   = { 0.5f * static_cast<float>(row + 1u), -0.125f, 0.875f };
++        snap.engram_rows.push_back(std::move(eng));
++    }
++
++    return snap;
++}
++
++static void test_canonical_live_state_and_tamper_detection() {
++    const chonk_test::LiveStateSnapshot base = make_reference_live_state(23u);
++    chonk_test::LiveStateSnapshot reloc = base;
++    reloc.opaque_arena_addr = 0x7fff98765432ull;
++    reloc.dead_padding      = { 0x00u, 0xffu };
++    std::reverse(reloc.kv_swa_pages.begin(), reloc.kv_swa_pages.end());
++    std::reverse(reloc.csa_pool_groups.begin(), reloc.csa_pool_groups.end());
++
++    chonk_test::CanonicalStateDiff diff;
++    assert(chonk_test::snapshot_equal(base, reloc, &diff));
++    assert(diff.equal);
++    assert(chonk_test::canonical_snapshot_sha256(base) == chonk_test::canonical_snapshot_sha256(reloc));
++
++    {
++        chonk_test::LiveStateSnapshot bad_swa = base;
++        bool tampered = false;
++        for (chonk_test::StatePage & sp : bad_swa.kv_swa_pages) {
++            if (sp.layer_id == 41u && sp.page_id == 2u) {
++                sp.values[1] += 1e-4f;
++                tampered = true;
++                break;
++            }
++        }
++        assert(tampered);
++        assert(!chonk_test::snapshot_equal(base, bad_swa, &diff));
++        assert(!diff.equal);
++        assert(diff.section == "kv_swa");
++        assert(diff.layer_id == 41u && diff.page_id == 2u);
++        assert(chonk_test::canonical_snapshot_sha256(base) != chonk_test::canonical_snapshot_sha256(bad_swa));
++    }
++
++    {
++        chonk_test::LiveStateSnapshot bad_kda = base;
++        bad_kda.kda_conv_history[2].values[3] -= 1e-3f;
++        assert(!chonk_test::snapshot_equal(base, bad_kda, &diff));
++        assert(diff.section == "kda_conv");
++        assert(diff.layer_id == 2u);
++        assert(chonk_test::canonical_snapshot_sha256(base) != chonk_test::canonical_snapshot_sha256(bad_kda));
++    }
++
++    {
++        chonk_test::LiveStateSnapshot bad_csa = base;
++        bad_csa.csa_pool_groups[3].values[0] += 0.01f;
++        assert(!chonk_test::snapshot_equal(base, bad_csa, &diff));
++        assert(diff.section == "csa_pool");
++        assert(diff.layer_id == 3u && diff.page_id == 3u);
++        assert(chonk_test::canonical_snapshot_sha256(base) != chonk_test::canonical_snapshot_sha256(bad_csa));
++    }
++
++    {
++        chonk_test::LiveStateSnapshot bad_engram = base;
++        bad_engram.engram_rows[1].values[2] += 0.005f;
++        assert(!chonk_test::snapshot_equal(base, bad_engram, &diff));
++        assert(diff.section == "engram");
++        assert(diff.layer_id == 1u && diff.page_id == 1u);
++        assert(chonk_test::canonical_snapshot_sha256(base) != chonk_test::canonical_snapshot_sha256(bad_engram));
++    }
++
++    {
++        chonk_test::RollbackAttemptSession session;
++        session.committed = base;
++        session.staging   = base;
++
++        const chonk_test::LiveStateSnapshot spec_state = make_reference_live_state(27u);
++        session.begin_attempt(0x1001ull, spec_state);
++        assert(session.attempt_valid && session.scheduler_handle_id == 0x1001ull);
++
++        const bool ok_fail = session.restore_or_invalidate(spec_state, true);
++        assert(!ok_fail);
++        assert(!session.attempt_valid);
++        assert(session.scheduler_handle_id == 0ull);
++        assert(chonk_test::snapshot_equal(session.committed, base));
++        assert(chonk_test::snapshot_equal(session.staging, base));
++
++        const chonk_test::LiveStateSnapshot next_committed = make_reference_live_state(24u);
++        session.begin_attempt(0x1002ull, next_committed);
++        const bool ok_pass = session.restore_or_invalidate(next_committed, false);
++        assert(ok_pass);
++        assert(!session.attempt_valid);
++        assert(session.scheduler_handle_id == 0ull);
++        assert(chonk_test::snapshot_equal(session.committed, next_committed));
++    }
++
++    std::printf("test_canonical_live_state_and_tamper_detection: OK\n");
++}
++
++}
++
++int main() {
++    llama_backend_init();
++    test_bailing3_csa_residue_rollback_parity();
++    test_alternating_replay_widths();
++    test_canonical_live_state_and_tamper_detection();
++    llama_backend_free();
++    std::printf("test-chonk-trajectory: ALL PASSED\n");
 +    return 0;
 +}
 diff --git a/tests/chonk/test-chonk-wave-c2.cpp b/tests/chonk/test-chonk-wave-c2.cpp
