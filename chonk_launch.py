@@ -70,7 +70,7 @@ PRESETS: tuple[str, ...] = ("auto", "speed", "quality", "low-ram", "long-ctx")
 SPARSE_DOWN_MODES: tuple[str, ...] = ("off", "cpu", "gpu", "both")
 NVME_DIRECT_DECODE_MODES: tuple[str, ...] = ("auto", "on", "off")
 CLIENTS: tuple[str, ...] = ("openwebui", "cline", "claude-code", "openai")
-COMMANDS: tuple[str, ...] = ("run", "serve", "doctor", "clients")
+COMMANDS: tuple[str, ...] = ("run", "serve", "doctor", "clients", "connect")
 
 NATIVE_CANDIDATE_ARCHS: tuple[str, ...] = ("muse-glimmer",)
 NATIVE_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
@@ -4459,7 +4459,9 @@ def check_host_ram(
 COMMAND_HELP = """commands (optional, all flags above also work with them):
   run MODEL                 download the model if needed, then start it with --preset auto
   serve [MODEL | -m FILE]   same as run, also for a GGUF file that you already have
+  doctor --share            redacted hardware receipt (see doctor --share --help)
   doctor                    check Python, llama-server, GPU, driver, RAM and disk without using the GPU
+  connect CLIENT            print local settings for claude-code, cursor or openclaw
   clients NAME              print settings for openwebui, cline, claude-code or openai
 
 MODEL is nemochonk, nemo422b, qwen4, cascade3, ornith15, glm47flash, glm54, hy41flash, ling33, or a Hugging Face owner/repo.
@@ -4707,6 +4709,511 @@ def unsupported_hf_flag(argv: list[str]) -> str | None:
     return None
 
 
+@dataclass(frozen=True)
+class RunFacts:
+    system: str
+    ram: float
+    available: float
+    vram: float
+    free: float
+    sm: int
+    commit: float = math.inf
+    nonlocal_free: float | None = None
+    uma: bool = False
+    arch: str = "x86_64"
+    flags: frozenset[str] | None = None
+    bus: str = "unknown"
+    rotational: bool = False
+    mbps: float | None = None
+    direct: bool | None = None
+    tune: str = "live"
+
+
+@dataclass(frozen=True)
+class RunModel:
+    name: str
+    params: float
+    trunk: float
+    state: float
+    extra_gpu: float = 0
+    extra_host: float = 0
+
+
+RUN_MODELS = {
+    "ling33": RunModel("Ling-3.3-flash", 547.61, 12.6, 1.1),
+    "glm54": RunModel("GLM-5.4", 724.78, 12, 1.4),
+    "deepseek41": RunModel("DeepSeek-V4.1-Flash", 543.58, 9.6, 0.6, 2, 32),
+    "nemo422b": RunModel("NemoChonk-422B", 405.87, 14.5, 1),
+}
+RUN_BPW = {"NVFP4": 4.502, "MXFP4": 4.25, "IQ2_M": 2.7, "IQ2_XS": 2.3125}
+
+
+def safe_budgets_gib(h, m):
+    win = h.system == "windows"
+    base = m.trunk + m.state + m.extra_gpu
+    if h.uma:
+        fixed = base + m.extra_host + max(2, .2 * h.vram) + .5
+        return min(h.free, h.available) - fixed, 0, 0
+    reserve = max(1, min(3.69, .12 * h.vram + .5)) if win else max(.75, min(2.5, .08 * h.vram + .375))
+    gpu = h.free - base - reserve - .25
+    margin = max(4, .15 * h.ram) if win else max(2, .08 * h.ram)
+    host = min(h.commit - margin, (.80 if win else .88) * h.available - .75) - m.extra_host
+    limit = h.ram / 2 if h.nonlocal_free is None else min(h.ram / 2, h.nonlocal_free)
+    pin = max(0, limit - max(1.5, .1 * limit)) if win else max(0, host)
+    return gpu, max(0, host), pin
+
+
+@dataclass(frozen=True)
+class RunMemory:
+    model: RunModel
+    sku: str
+    reason: str
+    weights: float
+    gpu: float
+    host: float
+    spill: float
+    hit: int
+    direct: bool | None
+    pin: float
+    deficit: float
+
+
+def select_optimal_sku(h, m, sizes=None, *, explicit=None, disable_direct=False, cache_mib=0):
+    if sizes is None:
+        sizes = {q: m.params * 1e9 * bits / (8 * GIB) for q, bits in RUN_BPW.items()}
+    gpu, host, pin = safe_budgets_gib(h, m)
+    room = max(0, gpu)
+    if cache_mib > 0:
+        room = min(room, cache_mib / 1024)
+    allowed = {"NVFP4": h.sm >= 120 or h.ram >= 448 or h.uma,
+               "MXFP4": h.sm >= 120, "IQ2_M": True, "IQ2_XS": True}
+    sku = explicit or next((q for q in RUN_BPW if q in sizes and allowed[q]
+                            and (q == "IQ2_XS" or sizes[q] <= room + host)), None)
+    if not sku or sku not in sizes:
+        raise LaunchConfigError("No safe automatic SKU in this listing. Choose an available :QUANT explicitly.")
+    routed = sizes[sku]
+    hot = min(room, routed)
+    warm = min(host, routed - hot)
+    spill = max(0, routed - hot - warm)
+    direct = h.direct
+    if disable_direct or h.rotational or h.bus in ("usb2", "hdd") or (h.mbps is not None and h.mbps < 350):
+        direct = False
+    if spill and h.system == "windows" and direct is False and not h.uma:
+        warm, spill = 0, routed - hot
+    reason = "explicit model choice" if explicit else (
+        "minimizes disk spill" if spill else "fits without spill")
+    hit = round(100 * ((hot + warm) / routed) ** .72) if routed else 100
+    base = m.trunk + m.state + m.extra_gpu
+    return RunMemory(m, sku, reason, m.trunk + routed, base + hot + (m.extra_host if h.uma else 0),
+                     0 if h.uma else warm + m.extra_host, spill, hit, direct, pin, max(0, -gpu))
+
+
+@dataclass(frozen=True)
+class RunDiagnostic:
+    code: str
+    severity: str
+    title: str
+    measured: str
+    cause: str
+    fix: str
+
+    def __str__(self):
+        return (f"[{self.code}] {self.severity}: {self.title}\n  Measured: {self.measured}"
+                f"\n  Cause: {self.cause}\n  Fix: {self.fix}")
+
+
+def _cpu_findings(arch, flags, add):
+    if arch == "x86_64" and flags is not None:
+        missing = sorted({"avx2", "f16c", "fma"} - flags)
+        if missing or "no_osxsave" in flags:
+            vm = "hypervisor" in flags
+            add("E201", "CPU cannot run the SIMD kernels", "missing " + ", ".join(missing or ["OSXSAVE"]),
+                "The guest may mask host instructions." if vm else "AVX2, F16C, FMA and OS AVX state are required.",
+                "Set the guest CPU type to host (-cpu host)." if vm else "Use a compatible CPU or a baseline build.")
+        elif not {"avx512f", "sha_ni"} <= flags:
+            add("W202", "Optional CPU instructions unavailable", ", ".join(sorted(flags)),
+                "AVX-512 or SHA-NI is absent.", "Keep the AVX2 fallback. No change required.", True)
+
+
+def run_preflight_diagnostics(h, p, *, strict_pin=False, allow_slow_disk=False,
+                              mmap_host=False, requested=0, target="ling-3.3"):
+    issues = []
+
+    def add(code, title, observed, cause, fix, warn=False):
+        issues.append(RunDiagnostic("CHONK-" + code, "WARN" if warn else "ERROR", title, observed, cause, fix))
+
+    _cpu_findings(h.arch, h.flags, add)
+    if h.system == "windows" and not h.uma:
+        if p.deficit > 0:
+            add("E101", "Insufficient WDDM LOCAL memory", f"{h.free:.2f} GiB free, short {p.deficit:.2f} GiB",
+                "Trunk, context and desktop reserve exceed free VRAM.",
+                f"Close GPU apps or reduce context: chonk run {target} -c 8192")
+        if max(p.host, requested) > p.pin:
+            add("E102", "WDDM NON_LOCAL pin limit", f"target {max(p.host, requested):.2f} GiB, cap {p.pin:.2f} GiB",
+                "Only part of host memory can be pinned.",
+                "Drop --strict-pin and --pin-experts. Use mapped weights with bounded pinning.", not strict_pin)
+        if h.commit < 8 or mmap_host:
+            add("E103", "Unsafe Windows host allocation", f"commit free {h.commit:.2f} GiB, mmap conflict={mmap_host}",
+                "Low commit risks error 1455." if h.commit < 8 else "Buffered mmap duplicates the host cache.",
+                "Enable a system-managed pagefile in sysdm.cpl." if h.commit < 8 else
+                f"Retry with chonk run {target} --moe-cache-host-mib 0")
+    if p.spill:
+        rate = "unknown" if h.mbps is None else f"{h.mbps:.1f} MB/s"
+        observed = f"{p.spill:.2f} GiB spill, {h.bus}, rotational={h.rotational}, 512K random {rate}"
+        if h.rotational or h.bus in ("usb2", "hdd") or (h.mbps is not None and h.mbps < 150):
+            add("E303", "Slow disk blocks streaming", observed, "Cold experts require fast random reads.",
+                f"Move weights to internal NVMe or accept slow reads: chonk run {target} --allow-slow-disk",
+                allow_slow_disk)
+        elif h.bus in ("usb3", "sata") or (h.mbps is not None and h.mbps < 600):
+            add("W301", "Slow storage", observed, "Cold reads can stall decode.",
+                "Move the model to internal NVMe. Queue depth is capped at 4.", True)
+        if h.direct is False:
+            add("W302", "Direct I/O unavailable", observed, "The filesystem rejected unbuffered reads.",
+                "Use a native NTFS or ext4 volume. In WSL, move weights from /mnt/c to ~/models.", True)
+    return issues
+
+
+def render_3line_memory_plan(h, p, root, cache="off"):
+    def clean(value, n):
+        text = re.sub(r"[^ -~]", "?", value)
+        return text if len(text) <= n else text[:n-3] + "..."
+
+    name, tag = clean(p.model.name, 24), clean(p.sku, 14)
+    first = f"[chonk] Model : {name} -> {tag} ({p.weights:.1f} GiB) | {p.reason}"
+    engine = "UMA zero-copy" if h.uma else "RAM-resident"
+    if p.spill:
+        engine = {True: "direct I/O", False: "buffered", None: "auto I/O"}[p.direct]
+    medium = "NVMe" if h.bus == "nvme" else "Disk"
+    tiers = f"UMA {p.gpu:.1f}/{h.vram:g}G" if h.uma else (
+        f"VRAM {p.gpu:.1f}/{h.vram:.0f}G | RAM {p.host:.1f}/{h.ram:.0f}G")
+    second = f"[chonk] Memory: {tiers} | {medium} {p.spill:.1f}G ({engine}, ~{p.hit}% hit)"
+    route = " /v1 + /v1/messages" if len(root) <= 23 and len(h.tune) <= 11 and cache == "off" else ""
+    last = f"[chonk] API   : {clean(root, 35)}{route} | Cache: {clean(cache, 12)} | Tune: {clean(h.tune, 14)}"
+    return [clean(line, 96) for line in (first, second, last)]
+
+
+def connect_text(args):
+    root = client_base_url(args.host, args.port)
+    name = str(args.model or "chonk")
+    if args.host.lower() not in NATIVE_LOOPBACK_HOSTS or not 1 <= args.port <= 65535:
+        raise LaunchConfigError("connect requires a loopback host and a port in 1..65535")
+    slots = args.n_parallel or 1
+    if args.ctx is not None and args.ctx < slots:
+        raise LaunchConfigError("connect requires at least one context token per slot")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}", name):
+        raise LaunchConfigError("Use --model with a short model ID, e.g. ling-3.3")
+    if args.client == "cursor":
+        return (f"Settings > Models > OpenAI API Key: chonk-local\nOverride OpenAI Base URL: {root}/v1\n"
+                f"Custom Model Name: {name}\nCloud-relayed requests cannot reach loopback. Use direct local mode.")
+    if args.client == "openclaw":
+        provider = dict(baseUrl=root, apiKey="chonk-local", api="anthropic-messages",
+                        models=[dict(id=name, name=name)])
+        return json.dumps({"models": {"providers": {"chonk": provider}},
+                           "agents": {"defaults": {"model": {"primary": "chonk/" + name}}}}, indent=2)
+    env = {"ANTHROPIC_BASE_URL": root, "ANTHROPIC_AUTH_TOKEN": "chonk-local",
+           "ANTHROPIC_MODEL": name, "ANTHROPIC_DEFAULT_HAIKU_MODEL": name,
+           "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
+    if args.ctx:
+        env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = str(args.ctx // slots)
+    win = detect_os(args.os_override) == "windows"
+    lines = [f"$env:{k} = '{v}'" if win else f"export {k}={shlex.quote(v)}" for k, v in env.items()]
+    return "\n".join([*lines, "claude --model " + name])
+
+
+def _run_host_memory():
+    if sys.platform == "win32":
+        status = (ctypes.c_uint64 * 8)()
+        status[0] = ctypes.sizeof(status)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            counters = (ctypes.c_size_t * 16)()
+            if not ctypes.windll.psapi.GetPerformanceInfo(ctypes.byref(counters), ctypes.sizeof(counters)):
+                raise OSError("GetPerformanceInfo failed")
+            commit = (counters[2] - counters[1]) * counters[10] / GIB
+            return status[1] / GIB, status[2] / GIB, max(0, commit)
+        raise OSError("GlobalMemoryStatusEx failed")
+    fields = dict(re.findall(r"^(\w+):\s+(\d+) kB", Path("/proc/meminfo").read_text(), re.M))
+    return int(fields["MemTotal"]) / 2**20, int(fields["MemAvailable"]) / 2**20, math.inf
+
+
+def _run_flags():
+    if _host_arch() != "x86_64":
+        return None
+    if sys.platform == "win32":
+        kernel = ctypes.windll.kernel32
+        if sys.getwindowsversion().build >= 19041 and not kernel.IsProcessorFeaturePresent(40):
+            return frozenset()
+        if kernel.GetEnabledXStateFeatures() & 6 != 6:
+            return frozenset({"no_osxsave"})
+        return None
+    try:
+        matches = re.findall(r"^flags\s*:\s*(.*)$", Path("/proc/cpuinfo").read_text(), re.M)
+        return frozenset.intersection(*(frozenset(s.split()) for s in matches)) if matches else None
+    except OSError:
+        return None
+
+
+def _run_storage(path, h, uuid):
+    folder = next((d for d in (path, *path.parents) if d.exists()), None)
+    if folder is None:
+        return h
+    try:
+        home = Path.home() / ".chonk"
+        data = json.loads((home / "autotune.json").read_text(encoding="utf-8"))
+        if data.get("schema") == 1 and data["system"] == h.system:
+            disk = data["hardware"]["storage"]
+            source = Path(disk["file"])
+            age = time.time() - data["sampled_unix"]
+            if not source.is_file() or source.stat().st_size != disk["file_bytes"]:
+                raise ValueError
+            direct = disk.get("direct")
+        elif data.get("schema_version") == 2 and data["host"]["os"] == h.system:
+            disk = data["storage"]
+            source = Path(disk["mount_root"])
+            age = time.time() - data["created_unix_s"]
+            if data["gpu"]["uuid"] != uuid or data["host"]["arch"] != h.arch:
+                raise ValueError
+            flags = data["host"].get("cpu_isa")
+            if (h.flags is None and isinstance(flags, list) and flags and all(isinstance(f, str) for f in flags)
+                    and 0 <= age < 30 * 86400):
+                h = replace(h, flags=frozenset(flags))
+            direct = disk.get("direct_io_ok")
+        else:
+            raise ValueError
+        if not 0 <= age < 30 * 86400 or source.stat().st_dev != folder.stat().st_dev:
+            raise ValueError
+        rate = disk.get("random_mib_s", {}).get("512")
+        mbps = float(rate) * 2**20 / 1e6 if rate is not None else None
+        if mbps is not None and (not math.isfinite(mbps) or mbps < 0):
+            raise ValueError
+        bus = str(disk.get("bus", h.bus)).lower()
+        if bus not in ("nvme", "sata", "usb3", "usb2", "hdd", "network", "unknown"):
+            bus = "unknown"
+        return replace(h, direct=direct if isinstance(direct, bool) else None, mbps=mbps,
+                       bus=bus, rotational=disk.get("rotational") is True, tune=f"cached {int(age // 3600)}h")
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RuntimeError):
+        pass
+    if sys.platform == "win32" and re.fullmatch("[A-Za-z]:", folder.drive):
+        letter = folder.drive[0]
+        probe = _probe(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                        f"$d=Get-Partition -DriveLetter {letter} | Get-Disk; "
+                        "if($d.UniqueId){$p=Get-PhysicalDisk | Where-Object UniqueId -eq $d.UniqueId; "
+                        "Write-Output ($d.BusType.ToString()+' '+$p.MediaType)}"])
+        if probe:
+            bus, _, media = probe.lower().partition(" ")
+            return replace(h, bus=bus if bus in ("sata", "nvme") else "unknown", rotational=media == "hdd")
+    elif sys.platform.startswith("linux"):
+        try:
+            device = folder.stat().st_dev
+            node = Path(f"/sys/dev/block/{os.major(device)}:{os.minor(device)}").resolve()
+            if (node / "partition").exists():
+                node = node.parent
+            return replace(h, rotational=(node / "queue/rotational").read_text().strip() == "1",
+                           bus="nvme" if node.name.startswith("nvme") else "unknown")
+        except OSError:
+            pass
+    return h
+
+
+def _run_gpu_memory(line, override, sm):
+    try:
+        if not line:
+            raise ValueError("GPU memory telemetry missing")
+        uuid, cap, total, free = map(str.strip, line.split(","))
+        major, minor = map(int, cap.split("."))
+        vram, free = float(total) / 1024, float(free) / 1024
+        if not uuid or uuid == "[N/A]" or not (0 < vram < math.inf and 0 <= free < math.inf):
+            raise ValueError("invalid GPU telemetry")
+    except ValueError:
+        if override is None:
+            raise
+        return "", override, override, sm or 86
+    if override is not None:
+        vram = min(vram, override)
+    return uuid, vram, min(free, vram), major * 10 + minor
+
+
+def _run_facts(args, path):
+    system = detect_os(args.os_override)
+    override = args.vram_gib
+    if override is None and args.vram_tier.lower() != "auto":
+        override = tier_to_nominal_gib(args.vram_tier)
+    if args.dry_run:
+        vram = override or 24
+        ram = args.ram_gib or 128
+        return RunFacts(system, ram, ram, vram, vram, args.sm or 86, tune="simulated")
+    mask = str(args.gpu_index) if args.gpu_index is not None else os.getenv("CUDA_VISIBLE_DEVICES", "0")
+    device = mask.split(",")[0].strip()
+    line = _probe(["nvidia-smi", f"--id={device}", "--query-gpu=uuid,compute_cap,memory.total,memory.free",
+                   "--format=csv,noheader,nounits"])
+    try:
+        ram, available, commit = _run_host_memory()
+        if any(not math.isfinite(x) or x < 0 for x in (ram, available)) or not ram:
+            raise ValueError("invalid memory counters")
+        if override is not None and not 0 < override < math.inf:
+            raise ValueError("invalid VRAM override")
+        uuid, vram, free, sm = _run_gpu_memory(line, override, args.sm)
+        facts = RunFacts(system, ram, min(ram, available), vram, free, sm, commit,
+                         arch=_host_arch(), flags=_run_flags())
+    except (OSError, ValueError, KeyError, AttributeError) as exc:
+        raise LaunchConfigError(f"Cannot size this run ({exc}). Check chonk doctor or use serve with :QUANT.") from exc
+    return _run_storage(path.resolve(), facts, uuid)
+
+
+def _has_model_quant(listing, sku):
+    pattern = rf"(^|[-_./]){re.escape(sku)}([-_./]|$)"
+    return any(f.name.lower().endswith(".gguf") and not _COMPANION_RE.search(f.name)
+               and re.search(pattern, f.name, re.I) for f in listing)
+
+
+def _sku_options(repo, listing):
+    options = {}
+    for sku in RUN_BPW:
+        if not _has_model_quant(listing, sku):
+            continue
+        try:
+            files, _ = _select_hub_files(repo, sku, listing, split_ok=False)
+        except LaunchConfigError:
+            continue
+        options[sku] = sum(f.size for f in files) / GIB if all(f.size for f in files) else None
+    return options
+
+
+def _direct_off(args):
+    return args.pin_experts or args.nvme_direct_decode == "off" or (
+        args.nvme_direct_decode == "auto" and any(os.getenv(k, "").strip() == "0"
+        for k in ("LLAMA_MOE_CACHE_DIRECT_IO", "CHONK_NVME_DIRECT_DECODE")))
+
+
+def _run_quant(args, pack, repo, folder, quant, listing):
+    if args.command != "run" or args.backend != "cuda" or args.print_client_config:
+        return None
+    model = RUN_MODELS.get(pack.alias) if pack else None
+    if not model and (pack or listing is None or quant or _has_model_quant(listing, "Q4_K_M")):
+        return None
+    options = _sku_options(repo, listing) if listing is not None else dict.fromkeys(RUN_BPW)
+    if not model and not options:
+        if any(re.search(r"(^|[-_./])(?:IQ1_M|IQ2_XXS)([-_./]|$)", f.name, re.I) for f in listing):
+            raise LaunchConfigError("No supported automatic SKU. Choose :QUANT explicitly.")
+        return None
+    if quant and quant.upper() not in RUN_BPW:
+        if listing is None:
+            return None
+        files, _ = _select_hub_files(repo, quant, listing, split_ok=False)
+        if not all(f.size for f in files):
+            return None
+        options = {quant.upper(): sum(f.size for f in files) / GIB}
+    if not model:
+        model = RunModel(repo.split("/")[-1], 0, 0, 0)
+        options = {key: size for key, size in options.items() if size is not None}
+    if not quant and not options:
+        raise LaunchConfigError("No complete supported SKU. Check the shards or specify :QUANT.")
+    h = _run_facts(args, folder)
+    tier = classify_vram_tier(h.vram, args.vram_tier, small_tiers=True)
+    ctx = args.ctx or (_LONG_CTX[tier] if args.preset == "long-ctx" else _PRESET_CTX[tier][0])
+    model = replace(model, state=model.state * ctx / 16384)
+    sizes = {key: max(size - model.trunk, 0) if size else model.params * 1e9 * RUN_BPW[key] / (8 * GIB)
+             for key, size in options.items()}
+    tag = quant.upper() if quant else None
+    if tag and tag not in sizes:
+        return None
+    p = select_optimal_sku(h, model, sizes, explicit=tag, cache_mib=args.cache_mib,
+                           disable_direct=_direct_off(args))
+    if args.dry_run and args.ram_gib is None and args.sm is None and ":" not in (args.hub_spec or ""):
+        p = replace(p, reason="offline pack default")
+    args.run_memory = h, p
+    return p.sku
+
+
+def _local_memory(args, plan, hub):
+    if not isinstance(plan, LaunchPlan) or args.command != "run" or plan.backend != "cuda" or args.print_client_config:
+        return None
+    preview = getattr(args, "run_memory", None)
+    if (args.dry_run and hub) or not args.model.is_file():
+        return preview
+    layout = read_gguf_layout(args.model)
+    if not layout:
+        return preview
+    weights = gpu_weight_bytes(args.model, layout)
+    routed = read_gguf_expert_bytes(args.model)
+    if weights is None or routed is None or routed > weights:
+        return preview
+    ctx = int(plan.cmd[plan.cmd.index("-c") + 1])
+    state = estimate_context_mib(layout, ctx=ctx, slots=plan.profile.default_n_parallel,
+                                 cache_type_k_idx=args.cache_type_k_idx)
+    res = plan.residency
+    fixed = (res.kv_mib + res.index_mib + res.recurrent_mib + res.draft_mib + res.compute_mib) / 1024 if res else (
+        sum(state) / 1024 if state else preview[1].model.state if preview else 0)
+    host = (read_gguf_host_table_bytes(args.model) or 0) / GIB
+    if hub and hub.host_table:
+        host = max(host, (hub.host_table.size or 0) / GIB)
+    m = RunModel(preview[1].model.name if preview else args.model.stem, 0, (weights - routed) / GIB, fixed, 0, host)
+    h = _run_facts(args, args.model)
+    tag = hub.quant if hub else next((q for q in RUN_BPW if q in args.model.name.upper()), "GGUF")
+    p = select_optimal_sku(h, m, {tag: routed / GIB}, explicit=tag, cache_mib=args.cache_mib,
+                           disable_direct=_direct_off(args))
+    if preview:
+        explicit = preview[1].reason == "explicit model choice"
+        p = replace(p, reason=preview[1].reason if explicit or not p.spill else "estimated disk spill")
+    return h, p
+
+
+def _guard_run(args, plan, memory, *, final):
+    if not memory or (args.dry_run and args.ram_gib is None and args.sm is None):
+        return plan
+    h, p = memory
+    cmd, env = list(plan.cmd), dict(plan.env)
+    mode = cmd[cmd.index("-lm") + 1]
+    direct = env.get("CHONK_NVME_DIRECT_DECODE", os.getenv("CHONK_NVME_DIRECT_DECODE")) == "1"
+    requested = (args.moe_cache_host_mib or 0) / 1024
+    pin_request = args.pin_budget_gib
+    if pin_request is None:
+        try:
+            pin_request = float(os.getenv("CHONK_PIN_BUDGET_GIB", "0"))
+        except ValueError:
+            pin_request = 0
+    if not math.isfinite(pin_request) or pin_request <= 0:
+        pin_request = 0
+    pin_target = p.weights - p.model.trunk if args.pin_experts or mode == "none" and plan.profile.use_cmoe else 0
+    conflict = mode == "mmap" and requested > 0 and (not direct or p.direct is False)
+    target = args.hub_spec or str(args.model)
+    target = powershell_quote(target) if h.system == "windows" else shlex.quote(target)
+    issues = run_preflight_diagnostics(h, p, strict_pin=args.strict_pin or args.pin_experts,
+                                       allow_slow_disk=args.allow_slow_disk, mmap_host=conflict,
+                                       requested=max(requested, pin_target, pin_request), target=target)
+    errors = [str(d) for d in issues if d.severity == "ERROR"]
+    if errors and not (args.print_cmd or args.dry_run):
+        raise LaunchConfigError("\n".join(errors))
+    if not final:
+        return plan
+    for d in issues:
+        if d.code != "CHONK-W202":
+            print(d, file=sys.stderr)
+        if d.code == "CHONK-E102" and plan.profile.use_cmoe:
+            if mode == "none":
+                cmd[cmd.index("-lm") + 1] = "auto"
+            if min(p.pin, pin_request or p.pin) < 1 / 1024:
+                cmd[cmd.index("-lm") + 1] = "mmap"
+            else:
+                env["CHONK_PIN_BUDGET_GIB"] = str(math.floor(min(p.pin, pin_request or p.pin) * 1024) / 1024)
+        if d.code == "CHONK-W301":
+            inherited = os.getenv("CHONK_NVME_QD", "")
+            depth = int(inherited) if re.fullmatch(r"[1-9][0-9]?", inherited) else 4
+            env["CHONK_NVME_QD"] = str(min(args.nvme_qd or depth, 4))
+    if h.system == "windows" and "--moe-cache-host-mib" in cmd and requested > p.pin:
+        cmd[cmd.index("--moe-cache-host-mib") + 1] = str(math.floor(p.pin * 1024))
+    if p.spill and p.direct is False:
+        env["CHONK_NVME_DIRECT_DECODE"] = "0"
+        if h.system == "windows" and "--moe-cache-host-mib" in cmd:
+            cmd[cmd.index("--moe-cache-host-mib") + 1] = "0"
+    elif p.spill and p.direct and not args.pin_experts and plan.profile.use_cmoe:
+        env.update(LLAMA_MOE_CACHE_DIRECT_IO="1", CHONK_NVME_DIRECT_DECODE="1")
+    if p.spill and plan.profile.use_cmoe and not args.pin_experts and cmd[cmd.index("-lm") + 1] == "none":
+        cmd[cmd.index("-lm") + 1] = "auto"
+    updated = replace(plan, cmd=cmd, env=env)
+    validate_launch_plan(updated)
+    return updated
+
+
 def _apply_command(p: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     """Turn the optional command words into the flags that the rest of the launcher uses."""
     command, *rest = args.words or [None]
@@ -4715,6 +5222,11 @@ def _apply_command(p: argparse.ArgumentParser, args: argparse.Namespace) -> None
         p.error(f"unknown command '{command}'. Commands: {', '.join(COMMANDS)}. To start a model: chonk run {command}")
     if len(rest) > 1 or (rest and command == "doctor"):
         p.error(f"too many arguments for {command}: {' '.join(rest)}")
+    if command == "connect":
+        if not rest or rest[0] not in ("claude-code", "cursor", "openclaw") or args.hf_repo or args.print_client_config:
+            p.error("connect needs claude-code, cursor or openclaw and an optional --model ID")
+        args.client = rest[0]
+        return
     if command == "clients":
         if args.model is not None or args.hf_repo is not None:
             p.error("clients does not take a model. Use: chonk run MODEL --print-client-config NAME")
@@ -4774,13 +5286,21 @@ def _preflight_companion_metadata(draft: HubFile) -> None:
         )
 
 
-def resolve_hub_model(spec: str, args: argparse.Namespace, *, offline: bool) -> HubModel:
-    """Find the files for an alias or OWNER/REPO, each with an optional :QUANT. Offline never uses the network."""
-    aliases = {pack.alias: pack for pack in MODEL_PACKS}
+def _pack_aliases() -> dict[str, ModelPack]:
     alias_lookup: dict[str, ModelPack] = {}
     for pack in MODEL_PACKS:
         for alias_name in (pack.alias, *pack.aliases):
             alias_lookup[re.sub(r"[-_.]", "", alias_name.lower())] = pack
+    for name, alias in (("nemochonk422b", "nemo422b"), ("nemochonk95b", "nemochonk"), ("hy41", "hy41flash")):
+        if name not in alias_lookup and alias in alias_lookup:
+            alias_lookup[name] = alias_lookup[alias]
+    return alias_lookup
+
+
+def resolve_hub_model(spec: str, args: argparse.Namespace, *, offline: bool) -> HubModel:
+    """Find the files for an alias or OWNER/REPO, each with an optional :QUANT. Offline never uses the network."""
+    aliases = {pack.alias: pack for pack in MODEL_PACKS}
+    alias_lookup = _pack_aliases()
     text = re.sub(r"^(https?://)?(huggingface\.co|hf\.co)/", "", spec.strip()).rstrip("/")
     name, _, quant = text.partition(":")
     norm_name = re.sub(r"[-_.]", "", name.lower())
@@ -4814,6 +5334,8 @@ def resolve_hub_model(spec: str, args: argparse.Namespace, *, offline: bool) -> 
             return HubModel(repo, known.tag, folder, (known,), draft, pack.host_table, (), models_root, managed_draft)
     eff_quant = quant or (pack.default_quant if pack and pack.default_quant else "")
     if offline:
+        legacy = args.dry_run and args.ram_gib is None and args.sm is None
+        eff_quant = _run_quant(args, pack, repo, folder, eff_quant if legacy else quant, None) or eff_quant
         if pack and pack.alias == "ling33" and eff_quant.lower() == "iq2_xs":
             preview_files = tuple(
                 HubFile(f"Ling-3.3-flash-IQ2_XS-Q6p-{i:05d}-of-00014.gguf") for i in range(1, 15)
@@ -4831,10 +5353,11 @@ def resolve_hub_model(spec: str, args: argparse.Namespace, *, offline: bool) -> 
         guess = HubFile(f"{stem}-{eff_quant or 'Q4_K_M'}.gguf")
         return HubModel(repo, eff_quant or "Q4_K_M", folder, (guess,), draft, None, tuple(notes_list), models_root, managed_draft)
     listing = _hub_listing(repo)
-    files, tag = _select_hub_files(repo, eff_quant, listing, split_ok=pack is not None and pack.host_table is not None)
     if draft is not None and draft.source_repo is not None:
         _preflight_companion_metadata(draft)
-    elif draft is not None and draft.sha256 is None:
+    eff_quant = _run_quant(args, pack, repo, folder, quant, listing) or eff_quant
+    files, tag = _select_hub_files(repo, eff_quant, listing, split_ok=pack is not None and pack.host_table is not None)
+    if draft is not None and draft.source_repo is None and draft.sha256 is None:
         by_name = {f.name: f for f in listing}
         draft = by_name.get(draft.name) or next(
             (f for f in listing if f.name.lower().endswith(".gguf") and is_dfly21_draft(f.name)),
@@ -5236,6 +5759,10 @@ def run_doctor(args: argparse.Namespace) -> int:
         else:
             rows.append(("info", "optional native bundle: not installed (optional; llama engine is active)", ""))
 
+    def cpu_row(code, title, measured, cause, fix, warn=False):
+        rows.append(("info" if warn else "FAIL", f"CHONK-{code} {title} ({measured})", "" if warn else fix))
+
+    _cpu_findings(_host_arch(), _run_flags(), cpu_row)
     print("chonk doctor")
     for status, finding, fix in rows:
         print(f"  [{status:<4}] {finding}" + (f"\n         fix: {fix}" if fix else ""))
@@ -5277,9 +5804,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         description="Cross-platform chonk.cpp launcher (Linux + Windows, 8GB-96GB CUDA & 12GB Vulkan).",
         epilog=COMMAND_HELP, formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    p.add_argument("words", nargs="*", metavar="COMMAND", help="Optional: run, serve, doctor or clients (see below)")
+    p.add_argument("words", nargs="*", metavar="COMMAND", help="Optional: run, serve, doctor, clients or connect (see below)")
     p.add_argument("-hf", "-hfr", "--hf-repo", dest="hf_repo", default=None, metavar="REPO[:QUANT]",
                    help="Same as the run command: download a GGUF from Hugging Face if needed, then start it")
+    p.add_argument("--strict-pin", action="store_true", help="Fail if the Windows pin budget is exceeded")
+    p.add_argument("--allow-slow-disk", action="store_true", help="Allow buffered spill on slow storage")
+    p.add_argument("--ram-gib", type=float, help="Simulated available and total RAM for run --dry-run")
+    p.add_argument("--sm", type=int, help="Simulated CUDA architecture for run --dry-run, e.g. 120")
     p.add_argument("--models-dir", type=Path, default=None,
                    help="Folder for downloaded models (default: $CHONK_MODELS_DIR, else ~/.cache/chonk/models)")
     p.add_argument("--no-draft", action="store_true", help="With run or -hf: do not download or use the pack's draft model")
@@ -5479,7 +6010,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args.engine_explicit = args.engine is not None
     args.engine = args.engine or "auto"
     _apply_command(p, args)
-    if args.command == "doctor":
+    if args.ram_gib is not None or args.sm is not None:
+        if args.command != "run" or not args.dry_run:
+            p.error("--ram-gib and --sm require run --dry-run")
+        if args.ram_gib is not None and not 0 < args.ram_gib <= 1048576 or args.sm is not None and args.sm <= 0:
+            p.error("invalid simulated memory or architecture")
+    if args.command in ("doctor", "connect"):
         return args
     if args.no_draft and args.force_draft:
         p.error("--no-draft and --force-draft cannot be combined")
@@ -5628,8 +6164,294 @@ def _slot_ctx(plan: LaunchPlan | NativePlan) -> int | None:
     return total_ctx // plan.profile.default_n_parallel if total_ctx > 0 else None
 
 
+class _ShareParser(argparse.ArgumentParser):
+    def error(self, message):
+        self.exit(2, "Invalid receipt options. Try chonk doctor --share --help\n")
+
+
+def _share_args(argv):
+    p = _ShareParser(prog="chonk doctor --share", allow_abbrev=False,
+                     description="Redacted local receipt. Markdown saves JSON and tries the clipboard. No upload.")
+    p.add_argument("command", choices=["doctor"], help=argparse.SUPPRESS)
+    p.add_argument("--share", action="store_true", required=True, help=argparse.SUPPRESS)
+    p.add_argument("--bin-dir", help=argparse.SUPPRESS)
+    p.add_argument("--os", help=argparse.SUPPRESS)
+    p.add_argument("--backend", choices=("cuda", "vulkan", "metal"), default="cuda")
+    p.add_argument("--gpu-index", type=int, default=0)
+    p.add_argument("--port", type=int, default=8080, help="Local llama-server port on 127.0.0.1")
+    p.add_argument("--ctx", type=int, help="Require this server slot context")
+    p.add_argument("--credit", help="Public @handle, opts in to attribution")
+    p.add_argument("--json", action="store_true", help="JSON stdout only, no file or clipboard")
+    p.add_argument("--no-copy", action="store_true")
+    p.add_argument("--no-save", action="store_true")
+    modes = p.add_mutually_exclusive_group()
+    modes.add_argument("--bench", metavar="PACK", help="Two synthetic requests to a fresh local server")
+    modes.add_argument("--from-last", action="store_true", help="Running server counters only")
+    modes.add_argument("--no-bench", action="store_true", help="Hardware only (default)")
+    a = p.parse_args(argv)
+    if not 1 <= a.port <= 65535 or not 0 <= a.gpu_index <= 255:
+        p.error("")
+    if a.ctx is not None and (not (a.bench or a.from_last) or not 1 <= a.ctx <= 2**24):
+        p.error("")
+    if a.credit is not None and (not re.fullmatch(r"@[A-Za-z0-9_][A-Za-z0-9_-]{0,38}", a.credit)
+                                 or a.credit.lower() in {"@everyone", "@here"}):
+        p.error("")
+    if a.bench is not None:
+        pack = _pack_aliases().get(re.sub(r"[-_.]", "", a.bench.lower()))
+        if pack is None:
+            p.error("")
+        a.bench = pack.alias
+    return a
+
+
+def _share_ram():
+    try:
+        if sys.platform == "win32":
+            status = (ctypes.c_uint64 * 8)()
+            status[0] = ctypes.sizeof(status)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return round(status[1] / GIB, 2)
+        elif sys.platform == "darwin":
+            return round(int(_probe(["sysctl", "-n", "hw.memsize"]) or "") / GIB, 2)
+        else:
+            return round(os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") / GIB, 2)
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
+def _share_gpu(a):
+    if a.backend == "cuda":
+        raw = _probe(["nvidia-smi", "-i", str(a.gpu_index),
+                      "--query-gpu=name,memory.total,driver_version", "--format=csv,noheader,nounits"]) or ""
+        match = re.fullmatch(
+            r"(?:NVIDIA )?(?:GeForce )?(RTX PRO 6000 Blackwell Workstation Edition|A100-SXM4-80GB|H100 80GB HBM3|"
+            r"(?:RTX (?:PRO )?|GTX |Tesla [A-Z]|[AHBL])[0-9]{2,4}"
+            r"(?: Ti| SUPER| Ada Generation| Laptop GPU| Blackwell| SXM[0-9]-[0-9]{2,3}GB){0,2})"
+            r", *([0-9]{3,7}), *([0-9]{3,4}\.[0-9]{1,3}(?:\.[0-9]{1,3})?)", raw)
+        if match:
+            return match[1], round(int(match[2]) / 1024, 2), match[3]
+    elif a.backend == "vulkan":
+        raw = _probe(["vulkaninfo", "--summary"]) or ""
+        names = re.findall(r"(?m)^[ \t]*deviceName[ \t]*=[ \t]*([^\r\n]+)", raw)
+        if a.gpu_index < len(names):
+            match = re.fullmatch(r"(?:AMD )?(Radeon RX [0-9]{4}(?: XT| XTX)?)|"
+                                 r"(?:NVIDIA )?(?:GeForce )?(RTX [0-9]{4}(?: Ti| SUPER)?)",
+                                 names[a.gpu_index].strip())
+            if match:
+                return match[1] or match[2], None, None
+    elif a.gpu_index == 0:
+        name = _probe(["sysctl", "-n", "machdep.cpu.brand_string"]) or ""
+        if re.fullmatch(r"Apple M[1-9](?: Pro| Max| Ultra)?", name):
+            return name, None, None
+    return None, None, None
+
+
+def _share_http(port, path, payload=None):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=300 if payload else 5)
+    try:
+        body = json.dumps(payload).encode() if payload else None
+        conn.request("POST" if body else "GET", path, body, {"Content-Type": "application/json"})
+        response = conn.getresponse()
+        if response.status != 200:
+            raise ValueError
+        raw = response.read(2**20 + 1)
+        if len(raw) > 2**20:
+            raise ValueError
+        data = json.loads(raw)
+        if type(data) is not dict or "error" in data:
+            raise ValueError
+        return data
+    finally:
+        conn.close()
+
+
+def _share_model(path):
+    if type(path) is str:
+        name = PureWindowsPath(path).name
+        for pack in MODEL_PACKS:
+            for file in pack.files:
+                if name == file.name:
+                    return pack.alias, file.tag
+            stem = re.escape(pack.repo.split("/")[-1].removesuffix("-chonk-GGUF"))
+            match = re.fullmatch(stem + r"-((?:NVFP4|MXFP4|IQ[1-4]_(?:M|S|XS|XXS)|Q[2-8]_(?:0|K|K_M))"
+                                 r"(?:-Q6p|-F16p)?)(?:-00001-of-[0-9]{5})?\.gguf", name)
+            if match:
+                return pack.alias, match[1]
+    return None, None
+
+
+def _share_count(value):
+    if type(value) is not int or not 0 <= value <= 2**53 - 1:
+        raise ValueError
+    return value
+
+
+def _share_metric(value):
+    if type(value) not in (int, float) or not 0 < value <= 1e9:
+        raise ValueError
+    return float(value)
+
+
+def _share_request(port, prompt):
+    params = dict(prompt=prompt, temperature=0, seed=42, cache_prompt=False, n_predict=300, stream=False)
+    start = time.perf_counter()
+    result = _share_http(port, "/completion", params)
+    seconds = _share_metric(time.perf_counter() - start)
+    t = result["timings"]
+    n, m = _share_count(t["prompt_n"]), _share_count(t["predicted_n"])
+    if not n or not 1 <= m <= 300 or _share_count(t["cache_n"]) or result.get("truncated"):
+        raise ValueError
+    proposed = _share_count(t.get("draft_n", 0))
+    accepted = _share_count(t["draft_n_accepted"] if proposed else t.get("draft_n_accepted", 0))
+    if accepted > proposed:
+        raise ValueError
+    row = dict(in_tok=n, out_tok=m, prefill_tps=_share_metric(t["prompt_per_second"]),
+               decode_tps=_share_metric(t["predicted_per_second"]), wall_tps=_share_metric(m / seconds),
+               wall_s=seconds, peak_rss_gib=None)
+    return row, accepted, proposed
+
+
+def _share_session(a, r):
+    props = _share_http(a.port, "/props")
+    stats = _share_http(a.port, "/chonk_stats")
+    if stats["object"] != "chonk.stats" or _share_count(stats["version"]) != 1:
+        raise ValueError
+    r["model"], r["quant"] = _share_model(props.get("model_path"))
+    build = re.fullmatch(r"(b[0-9]{1,9})-([0-9a-f]{7,40})", props.get("build_info", ""))
+    if build:
+        r["version"], r["build_sha"] = build.groups()
+    r["ctx"] = _share_count(props["default_generation_settings"]["n_ctx"])
+    if not 1 <= r["ctx"] <= 2**24 or (a.ctx and a.ctx != r["ctx"]):
+        raise ValueError
+    cache = stats["moe_cache"]
+    size = cache.get("cache_mib")
+    if size is not None:
+        if type(size) not in (int, float) or not 0 <= size <= 1e9:
+            raise ValueError
+        r["gpu_cache_gib"] = round(size / 1024, 3)
+    if cache.get("host_tier") is False:
+        r["host_tier"] = "off"
+    elif cache.get("host_tier") is True and type(cache.get("host_tier_pinned")) is bool:
+        r["host_tier"] = "pinned" if cache["host_tier_pinned"] else "pageable"
+    r["decode_rows"] = _share_count(stats["decode"]["rows"])
+    if a.from_last:
+        return
+    waves = stats["waves"]
+    if (r["model"] != a.bench or _share_count(props["total_slots"]) != 1 or stats["sleeping"] is not False
+            or any(_share_count(x) for x in (r["decode_rows"], waves["prefill_rows"],
+                                              waves["prompts"], waves["generating"]))):
+        raise ValueError
+    first, ac1, pr1 = _share_request(a.port, "Explain how tides affect a coastal wetland in detail.")
+    second, ac2, pr2 = _share_request(a.port, "Describe the main steps of making sourdough bread in detail.")
+    if any(row["in_tok"] + row["out_tok"] > r["ctx"] for row in (first, second)):
+        raise ValueError
+    r.update(req1_cold=first, req2_warm=second, prompt_set="chonk_std_v1",
+             seed=42, temp=0, cache_prompt=False)
+    if pr1 + pr2:
+        r["draft"].update(enabled=True, accepted=ac1 + ac2, proposed=pr1 + pr2)
+
+
+def _share_json(data):
+    return json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _share_receipt(a):
+    gpu, vram, driver = _share_gpu(a)
+    mode = "bench" if a.bench else "snapshot" if a.from_last else "hardware"
+    r = dict.fromkeys(("build_sha version pcie model quant manifest_sha8 gpu_cache_gib host_tier reader "
+                       "in_graph ctx req1_cold req2_warm prompt_set seed temp cache_prompt decode_rows").split())
+    r.update(schema="chonk.receipt.v1", mode=mode, backend=a.backend, gpu=gpu, driver=driver,
+             os={"win32": "windows", "linux": "linux", "darwin": "macos"}.get(sys.platform, "other"),
+             ram_gib=_share_ram(), vram_gib=vram, credit=a.credit or "anonymous", ugc_opt_in=bool(a.credit),
+             draft=dict(enabled=None, rev=None, accepted=None, proposed=None),
+             errors=[] if gpu else ["gpu_unavailable"])
+    if mode != "hardware":
+        try:
+            _share_session(a, r)
+        except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, AttributeError,
+                OverflowError, RecursionError):
+            r["errors"].append("bench_incomplete" if a.bench else "snapshot_unavailable")
+    r["sig"] = hashlib.sha256(_share_json(r).encode()).hexdigest()[:8]
+    return r
+
+
+def _share_markdown(r):
+    def show(key):
+        return "-" if r[key] is None else r[key]
+
+    lines = [
+        "### chonk.cpp Hardware Receipt",
+        "```text",
+        f"{show('gpu')} | VRAM {show('vram_gib')} GiB | RAM {show('ram_gib')} GiB",
+        f"{show('os')} | selected {show('backend')} | driver {show('driver')} | build {show('build_sha')}",
+        f"{show('model')} {show('quant')} | ctx {show('ctx')} | host {show('host_tier')} | GPU cache {show('gpu_cache_gib')} GiB",
+    ]
+    if r["mode"] == "snapshot":
+        lines.append(f"Session decode rows {show('decode_rows')} (cumulative)")
+    if r["req1_cold"]:
+        lines.append("Fresh session, distinct prompts | in/out | prefill/decode/wall tok/s | elapsed")
+        for key, label in (("req1_cold", "Cold"), ("req2_warm", "Warm")):
+            row = r[key]
+            lines.append(f"{label} | {row['in_tok']}/{row['out_tok']} | {row['prefill_tps']:.2f}/"
+                         f"{row['decode_tps']:.2f}/{row['wall_tps']:.2f} | {row['wall_s']:.2f}s")
+    if r["errors"]:
+        lines.append("Check " + ", ".join(r["errors"]))
+    lines.extend([f"Credit {r['credit']} | {r['sig']}", "```", "```chonk-receipt", _share_json(r), "```"])
+    return "\n".join(lines)
+
+
+def _share_copy(text):
+    if sys.platform == "win32":
+        commands = [[os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "clip.exe")]]
+    else:
+        commands = [["pbcopy"]] if sys.platform == "darwin" else [["wl-copy"], ["xclip", "-selection", "clipboard"]]
+    for cmd in commands:
+        try:
+            proc = subprocess.run(cmd, input=text.encode("ascii"), stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL, timeout=2)
+            if not proc.returncode:
+                return True
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return False
+
+
+def _run_share(argv):
+    a = _share_args(argv)
+    try:
+        receipt = _share_receipt(a)
+        raw = _share_json(receipt)
+        text = raw if a.json else _share_markdown(receipt)
+        print(text)
+    except Exception:
+        print("Receipt unavailable.", file=sys.stderr)
+        return 1
+    if not a.json:
+        if not a.no_save:
+            from datetime import datetime, timezone
+            name = datetime.now(timezone.utc).strftime("chonk_receipt_%Y%m%dT%H%M%S%fZ.json")
+            try:
+                with open(name, "x", encoding="ascii") as f:
+                    f.write(raw + "\n")
+            except OSError:
+                print("Receipt file unavailable.", file=sys.stderr)
+        if not a.no_copy and not _share_copy(text):
+            print("Clipboard unavailable. Copy stdout.", file=sys.stderr)
+    return int(any(code != "gpu_unavailable" for code in receipt["errors"]))
+
+
 def main(argv: list[str] | None = None) -> int:
+    tokens = sys.argv[1:] if argv is None else argv
+    if any(token.partition("=")[0] == "--share" for token in tokens):
+        return _run_share(tokens)
     args = parse_args(argv)
+    if args.command == "connect":
+        try:
+            print(connect_text(args))
+            return 0
+        except LaunchConfigError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
     if args.command in ("run", "serve", "doctor") or args.hub_spec is not None:
         args.bin_dir = find_bin_dir(args.bin_dir, args.os_override)
     if args.command == "doctor":
@@ -5655,6 +6477,7 @@ def main(argv: list[str] | None = None) -> int:
         print(_format_engine_decision(decision, args.backend.strip().lower()), file=sys.stderr)
         if decision.selected is None:
             raise LaunchConfigError(_engine_refusal_message(decision, native_ctx))
+        memory = None
         explicit_draft = args.draft is not None
         draft_guard_note: str | None = None
         plan_only = args.dry_run or args.print_cmd or client_config is not None
@@ -5702,11 +6525,14 @@ def main(argv: list[str] | None = None) -> int:
             if draft_guard_note:
                 plan = replace(plan, notes=(*plan.notes, draft_guard_note))
             if hub is not None and not plan_only:
+                _guard_run(args, plan, getattr(args, "run_memory", None), final=False)
                 preflight_download(hub, plan)
                 download_hub_model(hub)
                 plan = plan_for_engine(args, hub, decision)
                 if draft_guard_note:
                     plan = replace(plan, notes=(*plan.notes, draft_guard_note))
+            memory = _local_memory(args, plan, hub)
+            plan = _guard_run(args, plan, memory, final=True)
         if client_config is not None:
             # The plan knows the final context, so the settings can name it.
             client_model = Path(plan.model_variant) if isinstance(plan, NativePlan) else args.model
@@ -5731,6 +6557,10 @@ def main(argv: list[str] | None = None) -> int:
 
     include_engine = bool(getattr(args, "engine_explicit", False)) or isinstance(plan, NativePlan)
     payload = plan_to_dict(plan, decision=decision, include_engine=include_engine)
+    if memory:
+        lines = render_3line_memory_plan(*memory, client_base_url(args.host, args.port))
+        payload["memory_plan"] = lines
+        payload["memory_estimate"] = asdict(memory[1])
     if client_config is not None:
         payload["client_config"] = client_config
     if hub is not None:
@@ -5751,7 +6581,7 @@ def main(argv: list[str] | None = None) -> int:
         print(client_config["text"])
 
     if (args.command in ("run", "serve") or hub is not None) and client_config is None and not args.json:
-        print(endpoint_banner(plan, args), file=sys.stderr)
+        print("\n".join(lines) if memory else endpoint_banner(plan, args), file=sys.stderr)
 
     if plan_only:
         return 0

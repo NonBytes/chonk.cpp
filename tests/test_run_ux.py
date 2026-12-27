@@ -1,0 +1,433 @@
+from dataclasses import replace
+import json
+import math
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+import chonk_launch as cl
+
+
+FULL = frozenset("avx2 f16c fma avx512f sha_ni".split())
+WIN = cl.RunFacts("windows", 128, 112, 24, 23, 86, 135, 62.5, flags=FULL, bus="nvme", mbps=4600, direct=True)
+LINUX = cl.RunFacts("linux", 256, 236, 32, 31, 120, flags=FULL, bus="nvme", mbps=4600, direct=True)
+LING = cl.RUN_MODELS["ling33"]
+XS, M, MX, NV = "IQ2_XS", "IQ2_M", "MXFP4", "NVFP4"
+
+
+@pytest.fixture(autouse=True)
+def offline(monkeypatch, tmp_path):
+    def blocked(*args, **kwargs):
+        pytest.fail(f"unexpected process, network or download: {args!r}")
+
+    monkeypatch.chdir(tmp_path)
+    for key in tuple(cl.os.environ):
+        if key.startswith(("CHONK_", "LLAMA_", "CUDA_")):
+            monkeypatch.delenv(key)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setenv("CHONK_MODELS_DIR", str(tmp_path / "weights"))
+    monkeypatch.setattr(cl.subprocess, "run", blocked)
+    monkeypatch.setattr(cl.urllib.request, "urlopen", blocked)
+    monkeypatch.setattr(cl, "download_hub_model", blocked)
+    monkeypatch.setattr(cl, "_probe", blocked)
+
+
+@pytest.mark.parametrize("host,expected", [
+    (WIN, (XS, XS, XS)),
+    (replace(LINUX, vram=24, free=23, sm=89), (M, M, XS)),
+    (LINUX, (M, M, XS)),
+    (replace(LINUX, ram=384, available=360), (NV, NV, M)),
+    (replace(WIN, ram=512, available=490, commit=560, vram=32, free=31, sm=120), (NV, NV, NV)),
+    (cl.RunFacts("macos", 128, 112, 96, 92, 0, uma=True, arch="arm64"), (XS, XS, XS)),
+])
+def test_hardware_matrix(host, expected):
+    for alias, sku in zip(("ling33", "deepseek41", "glm54"), expected):
+        m = cl.RUN_MODELS[alias]
+        p = cl.select_optimal_sku(host, m)
+        assert p.sku == sku
+        assert p.gpu + p.host + p.spill == pytest.approx(p.weights + m.state + m.extra_gpu + m.extra_host)
+        assert not host.uma or p.host == 0
+        assert 0 <= p.hit <= 100
+        lines = cl.render_3line_memory_plan(host, p, "http://127.0.0.1:8080")
+        assert len(lines) == 3 and all(x.isascii() and len(x) <= 96 for x in lines)
+        assert sku in lines[0] and ("UMA" if host.uma else "RAM") in lines[1]
+        assert "Cache:" in lines[2] and "Tune:" in lines[2]
+
+
+@pytest.mark.parametrize("host,sku", [
+    (replace(LINUX, ram=336, available=300), MX),
+    (replace(LINUX, ram=384, available=360, sm=89), M),
+    (replace(LINUX, ram=447.99, available=420, sm=89), M),
+    (replace(LINUX, ram=448, available=420, sm=89), NV),
+    (replace(LINUX, ram=400, vram=400, free=393, available=393, uma=True, sm=0), NV),
+    (replace(LINUX, ram=512, available=110), XS),
+    (replace(LINUX, ram=512, available=470, commit=140), XS),
+])
+def test_eligibility(host, sku):
+    assert cl.select_optimal_sku(host, LING).sku == sku
+
+
+def test_exact_fit_and_floor():
+    gpu, ram, _ = cl.safe_budgets_gib(LINUX, LING)
+    sizes = {NV: gpu + ram, MX: 190, M: 170, XS: 150, "IQ1_M": 1, "IQ2_XXS": 1}
+    assert cl.select_optimal_sku(LINUX, LING, sizes).sku == NV
+    sizes[NV] = math.nextafter(sizes[NV], math.inf)
+    assert cl.select_optimal_sku(LINUX, LING, sizes).sku == MX
+    assert cl.select_optimal_sku(WIN, LING, sizes, explicit=NV).spill > 0
+    with pytest.raises(cl.LaunchConfigError):
+        cl.select_optimal_sku(WIN, LING, {k: v for k, v in sizes.items() if k != XS})
+
+
+def test_render_ascii_and_snapshot():
+    p = cl.select_optimal_sku(WIN, LING)
+    lines = cl.render_3line_memory_plan(WIN, p, "http://127.0.0.1:8080")
+    assert lines == [
+        "[chonk] Model : Ling-3.3-flash -> IQ2_XS (160.0 GiB) | minimizes disk spill",
+        "[chonk] Memory: VRAM 19.4/24G | RAM 88.9/128G | NVMe 52.9G (direct I/O, ~73% hit)",
+        "[chonk] API   : http://127.0.0.1:8080 /v1 + /v1/messages | Cache: off | Tune: live",
+    ]
+    dirty = replace(p, model=replace(LING, name="\n\u2603\x1b" * 100))
+    lines = cl.render_3line_memory_plan(WIN, dirty, "a" * 500)
+    assert len("\n".join(lines).splitlines()) == 3
+    assert all(s.isascii() and s.isprintable() and len(s) <= 96 for s in lines)
+
+
+def diagnostics(h, **kw):
+    return {d.code: d for d in cl.run_preflight_diagnostics(h, cl.select_optimal_sku(h, LING), **kw)}
+
+
+@pytest.mark.parametrize("changes,options,code,severity", [
+    (dict(free=11.2), {}, "E101", "ERROR"),
+    ({}, {}, "E102", "WARN"),
+    (dict(nonlocal_free=0), dict(strict_pin=True), "E102", "ERROR"),
+    (dict(commit=7.999), {}, "E103", "ERROR"),
+    ({}, dict(mmap_host=True), "E103", "ERROR"),
+    (dict(flags=FULL - {"avx2"}), {}, "E201", "ERROR"),
+    (dict(flags=FULL - {"f16c"}), {}, "E201", "ERROR"),
+    (dict(flags=FULL - {"fma"}), {}, "E201", "ERROR"),
+    (dict(flags=FULL | {"no_osxsave"}), {}, "E201", "ERROR"),
+    (dict(flags=FULL - {"avx512f"}), {}, "W202", "WARN"),
+    (dict(flags=FULL - {"sha_ni"}), {}, "W202", "WARN"),
+    (dict(mbps=150), {}, "W301", "WARN"),
+    (dict(mbps=599.99), {}, "W301", "WARN"),
+    (dict(bus="sata"), {}, "W301", "WARN"),
+    (dict(bus="usb3"), {}, "W301", "WARN"),
+    (dict(direct=False), {}, "W302", "WARN"),
+    (dict(mbps=149.99), {}, "E303", "ERROR"),
+    (dict(rotational=True), {}, "E303", "ERROR"),
+    (dict(bus="usb2"), {}, "E303", "ERROR"),
+    (dict(bus="usb2"), dict(allow_slow_disk=True), "E303", "WARN"),
+])
+def test_diagnostics(changes, options, code, severity):
+    d = diagnostics(replace(WIN, **changes), **options)["CHONK-" + code]
+    assert d.severity == severity and all((d.title, d.measured, d.cause, d.fix))
+    assert str(d).startswith(f"[CHONK-{code}] {severity}")
+    assert len(str(d).splitlines()) == 4
+
+
+def test_boundaries():
+    assert "CHONK-E103" not in diagnostics(replace(WIN, commit=8))
+    assert "CHONK-W301" not in diagnostics(replace(WIN, mbps=600))
+    assert not diagnostics(replace(LINUX, bus="usb2", direct=False, rotational=True, mbps=0))
+    assert not diagnostics(replace(LINUX, flags=frozenset(), arch="arm64"))
+    assert "-cpu host" in diagnostics(replace(WIN, flags={"hypervisor"}))["CHONK-E201"].fix
+    assert cl.select_optimal_sku(replace(WIN, mbps=350), LING).direct
+    p = cl.select_optimal_sku(replace(WIN, mbps=349.99), LING)
+    assert not p.direct and p.host == 0
+    assert cl.select_optimal_sku(replace(LINUX, available=100, direct=False), LING).host > 0
+
+
+@pytest.mark.parametrize("model,ram,sm,expected", [
+    ("ling-3.3", 128, 86, XS), ("ling33", 256, 120, M), ("ling33", 512, 120, NV),
+    ("ling33:IQ2_XS", 512, 120, XS), ("ling33:NVFP4", 128, 86, NV),
+    ("glm-5.4", 512, 120, NV), ("nemochonk-422b", 256, 89, M),
+])
+def test_dry_cli(capsys, model, ram, sm, expected):
+    assert cl.main(["run", model, "--dry-run", "--json", "--os", "linux", "--threads", "8",
+                    "--ram-gib", str(ram), "--sm", str(sm), "--vram-gib", "32", "--port", "9123"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["download"]["quant"] == data["memory_estimate"]["sku"] == expected
+    assert len(data["memory_plan"]) == 3 and "9123" in data["memory_plan"][2]
+    assert expected in data["cmd"][data["cmd"].index("-m") + 1]
+
+
+def test_unpublished_and_invalid(capsys):
+    assert cl.main(["run", "deepseek-v4.1", "--dry-run", "--ram-gib", "512"]) == 2
+    assert "not published" in capsys.readouterr().err
+    for flags in (["--ram-gib", "1"], ["--dry-run", "--ram-gib", "nan"], ["--dry-run", "--sm", "-1"]):
+        with pytest.raises(SystemExit):
+            cl.parse_args(["run", "ling33", *flags])
+
+
+def test_one_listing_available_only(monkeypatch):
+    calls = []
+    files = [cl.HubFile(f"Ling-{q}.gguf") for q in (XS, M, "IQ1_M", "IQ2_XXS", "Q4_K_M")]
+    files += [cl.HubFile("Ling-NVFP4-00001-of-00002.gguf"), cl.HubFile("mtp-Ling-MXFP4.gguf")]
+    monkeypatch.setattr(cl, "_hub_listing", lambda repo: calls.append(repo) or files)
+    monkeypatch.setattr(cl, "_run_facts", lambda *_: replace(LINUX, ram=512, available=480))
+    args = cl.parse_args(["run", "ling33"])
+    hub = cl.resolve_hub_model("ling33", args, offline=False)
+    assert hub.quant == M and len(calls) == 1 and hub.files == (files[1],)
+    assert cl.resolve_hub_model("ling33:IQ2_XS", args, offline=False).quant == XS
+
+
+def test_repository_actual_sizes(monkeypatch):
+    listing = [cl.HubFile(f"Repo-{q}.gguf", n * cl.GIB) for q, n in [(NV, 333), (MX, 285), (M, 200), (XS, 150)]]
+    listing.append(cl.HubFile("mmproj-Q4_K_M.gguf"))
+    monkeypatch.setattr(cl, "_hub_listing", lambda repo: listing)
+    monkeypatch.setattr(cl, "_run_facts", lambda *_: LINUX)
+    args = cl.parse_args(["run", "owner/repo"])
+    assert cl.resolve_hub_model("owner/repo", args, offline=False).quant == M
+    listing[:] = [cl.HubFile("Repo-IQ1_M.gguf")]
+    with pytest.raises(cl.LaunchConfigError):
+        cl.resolve_hub_model("ling33", cl.parse_args(["run", "ling33"]), offline=False)
+
+
+@pytest.mark.parametrize("quants", [("Q8_0", "Q4_K_M", M, XS), ("Q4_K_M", "IQ1_M")])
+def test_repository_keeps_default_quant(monkeypatch, quants):
+    listing = [cl.HubFile(f"Repo-{q}.gguf", 10 * cl.GIB) for q in quants]
+    monkeypatch.setattr(cl, "_hub_listing", lambda repo: listing)
+    monkeypatch.setattr(cl, "_run_facts", lambda *_: LINUX)
+    args = cl.parse_args(["run", "owner/repo"])
+    hub = cl.resolve_hub_model("owner/repo", args, offline=False)
+    assert hub.quant == "Q4_K_M" and hub.files[0].name == "Repo-Q4_K_M.gguf"
+
+
+def test_print_cmd_reports_insufficient_vram(monkeypatch, capsys):
+    monkeypatch.setattr(cl, "_probe", lambda cmd: "GPU-ab, 8.6, 24576, 12000")
+    monkeypatch.setattr(cl, "_query_nvidia_smi", lambda *_: cl.parse_nvidia_smi_line("RTX 3090, 8.6, 24576"))
+    monkeypatch.setattr(cl, "_run_host_memory", lambda: (128, 112, 135))
+    monkeypatch.setattr(cl, "_run_flags", lambda: FULL)
+    monkeypatch.setattr(cl, "_run_storage", lambda path, h, uuid: h)
+    monkeypatch.setattr(cl, "read_mem_available_bytes", lambda: 112 * cl.GIB)
+    monkeypatch.setattr(cl, "_hub_listing", lambda repo: [cl.HubFile("Ling-IQ2_XS.gguf")])
+    args = ["run", "ling33", "--os", "windows", "--threads", "8"]
+    assert cl.main(args + ["--print-cmd"]) == 0
+    out, err = capsys.readouterr()
+    assert "llama-server" in out and "IQ2_XS" in out
+    assert "[CHONK-E101] ERROR" in err and "11.72 GiB free" in err
+    assert cl.main(args) == 2
+    assert "[CHONK-E101] ERROR" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("host,code,extra", [
+    (replace(WIN, free=8), "E101", []), (WIN, "E102", ["--strict-pin"]),
+    (replace(WIN, commit=2), "E103", []), (replace(WIN, flags=frozenset()), "E201", []),
+    (replace(WIN, rotational=True), "E303", []),
+])
+def test_fatal_before_download(monkeypatch, capsys, host, code, extra):
+    monkeypatch.setattr(cl, "_run_facts", lambda *_: host)
+    monkeypatch.setattr(cl, "_hub_listing", lambda repo: [cl.HubFile("Ling-IQ2_XS.gguf")])
+    monkeypatch.setattr(cl, "_override_compute_cap", lambda **kw: "8.6")
+    monkeypatch.setattr(cl, "read_mem_available_bytes", lambda: 112 * cl.GIB)
+    assert cl.main(["run", "ling33", "--threads", "8", "--vram-gib", "24", *extra]) == 2
+    assert "CHONK-" + code in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("changes,extra,key,value", [
+    ({}, [], "CHONK_PIN_BUDGET_GIB", "56.25"),
+    (dict(bus="sata"), [], "CHONK_NVME_QD", "4"),
+    (dict(direct=False), [], "CHONK_NVME_DIRECT_DECODE", "0"),
+    (dict(mbps=100), ["--allow-slow-disk"], "CHONK_NVME_DIRECT_DECODE", "0"),
+])
+def test_guard_effects(monkeypatch, capsys, changes, extra, key, value):
+    monkeypatch.setattr(cl, "_run_facts", lambda *_: replace(WIN, **changes))
+    assert cl.main(["run", "ling33", "--dry-run", "--json", "--ram-gib", "128",
+                    "--os", "windows", "--threads", "8", *extra]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["env"][key] == value
+
+
+@pytest.mark.parametrize("client", ["claude-code", "cursor", "openclaw"])
+@pytest.mark.parametrize("system", ["linux", "windows"])
+def test_connect(client, system, capsys):
+    assert cl.main(["connect", client, "--model", "ling-3.3", "--port", "8787", "--os", system]) == 0
+    out = capsys.readouterr().out
+    base = "http://127.0.0.1:8787"
+    assert "chonk-local" in out and "ling-3.3" in out and base in out
+    if client == "cursor":
+        assert base + "/v1" in out and "loopback" in out
+    elif client == "openclaw":
+        provider = json.loads(out)["models"]["providers"]["chonk"]
+        assert provider["baseUrl"] == base and provider["api"] == "anthropic-messages"
+    else:
+        assert out.startswith("$env:" if system == "windows" else "export ")
+        assert base + "/v1" not in out and "ANTHROPIC_AUTH_TOKEN" in out and "claude --model ling-3.3" in out
+    assert not list(Path.cwd().iterdir())
+
+
+def test_connect_rejects_unsafe_input():
+    for extra in (["--host", "0.0.0.0"], ["--port", "65536"], ["-m", "x;echo"], ["-m", "x'y"]):
+        assert cl.main(["connect", "claude-code", *extra]) == 2
+
+
+
+def test_local_shards_and_user_path(monkeypatch, capsys):
+    from test_v23_residency_and_ux import write_gguf
+
+    paths = [Path(f"Local-NVFP4-{n:05d}-of-00002.gguf") for n in (1, 2)]
+    for i, path in enumerate(paths):
+        write_gguf(path, "bailingmoe3", {"split.count": 2},
+                   {f"blk.{i}.ffn_down_exps.weight": 4096, f"blk.{i}.attn.weight": 1024})
+    assert cl.main(["run", str(paths[0]), "--dry-run", "--ram-gib", "128", "--os", "linux",
+                    "--threads", "8", "--engine", "llama", "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["memory_estimate"]["sku"] == NV
+    assert data["memory_estimate"]["weights"] == 10240 / cl.GIB
+    assert "download" not in data and str(paths[0]) in data["cmd"]
+
+
+@pytest.mark.parametrize("age,uuid,expected", [(1, "gpu1", True), (30 * 86400, "gpu1", False),
+                                              (-20, "gpu1", False), (1, "gpu2", False)])
+def test_profile_freshness(monkeypatch, age, uuid, expected):
+    monkeypatch.setattr(cl, "_probe", lambda cmd: None)
+    data = dict(schema_version=2, created_unix_s=cl.time.time() - age,
+                host=dict(os="windows", arch="x86_64", cpu_isa=sorted(FULL)), gpu=dict(uuid=uuid),
+                storage=dict(mount_root=str(Path.cwd()), direct_io_ok=False, bus="usb3",
+                             random_mib_s={"512": 500}))
+    Path(".chonk").mkdir()
+    Path(".chonk/autotune.json").write_text(json.dumps(data))
+    h = cl._run_storage(Path.cwd(), replace(WIN, flags=None, mbps=None, direct=None), "gpu1")
+    assert (h.tune.startswith("cached")) == expected
+    if expected:
+        assert h.mbps == pytest.approx(524.288) and h.direct is False and h.flags == FULL
+    else:
+        assert h.mbps is None and h.flags is None
+
+
+def test_empty_cached_cpu_isa_is_unknown():
+    data = dict(schema_version=2, created_unix_s=cl.time.time(), gpu=dict(uuid="gpu1"),
+                host=dict(os="windows", arch="x86_64", cpu_isa=[]), storage=dict(mount_root=str(Path.cwd())))
+    Path(".chonk").mkdir()
+    Path(".chonk/autotune.json").write_text(json.dumps(data))
+    h = cl._run_storage(Path.cwd(), replace(WIN, flags=None), "gpu1")
+    assert h.tune.startswith("cached") and h.flags is None
+    assert "CHONK-E201" not in diagnostics(h)
+
+
+def test_schema_one_storage_only():
+    path = Path("model.gguf").resolve()
+    path.write_bytes(b"mock")
+    data = dict(schema=1, sampled_unix=cl.time.time(), system="linux",
+                hardware=dict(storage=dict(file=str(path), file_bytes=4, direct=True, random_mib_s={"512": 100})))
+    Path(".chonk").mkdir()
+    Path(".chonk/autotune.json").write_text(json.dumps(data))
+    h = cl._run_storage(path, LINUX, "gpu1")
+    assert h.available == LINUX.available and h.free == LINUX.free and h.mbps == pytest.approx(104.8576)
+
+
+@pytest.mark.parametrize("line", [None, "GPU-ab, 8.6, 24576, [N/A]", "bad telemetry"])
+def test_vram_override_without_telemetry(monkeypatch, capsys, line):
+    from test_v23_residency_and_ux import write_gguf
+
+    def storage(path, h, uuid):
+        assert uuid == ""
+        assert (h.vram, h.free, h.sm, h.ram, h.available, h.commit) == (24, 24, 86, 128, 112, 135)
+        return h
+
+    write_gguf(Path("local.gguf"), "bailingmoe3", tensors={"blk.0.ffn_down_exps.weight": 4096})
+    monkeypatch.setattr(cl, "_probe", lambda cmd: line)
+    monkeypatch.setattr(cl, "_override_compute_cap", lambda **kw: "override")
+    monkeypatch.setattr(cl, "_run_host_memory", lambda: (128, 112, 135))
+    monkeypatch.setattr(cl, "_run_flags", lambda: FULL)
+    monkeypatch.setattr(cl, "read_mem_available_bytes", lambda: 112 * cl.GIB)
+    monkeypatch.setattr(cl, "_run_storage", storage)
+    for model in ("ling33", "local.gguf"):
+        args = ["run", model, "--print-cmd", "--vram-gib", "24", "--threads", "8"]
+        assert cl.main(args) == 0
+        out, err = capsys.readouterr()
+        assert "llama-server" in out and "[chonk] Memory:" in err
+    args = cl.parse_args(["run", "ling33", "--vram-tier", "24GB"])
+    assert cl._run_facts(args, Path.cwd()).vram == 24
+    with pytest.raises(cl.LaunchConfigError, match="Cannot size this run"):
+        cl._run_facts(cl.parse_args(["run", "ling33"]), Path.cwd())
+
+
+def test_vram_override_requires_host_memory(monkeypatch):
+    def unavailable():
+        raise OSError("host RAM unavailable")
+
+    monkeypatch.setattr(cl, "_probe", lambda cmd: None)
+    monkeypatch.setattr(cl, "_run_host_memory", unavailable)
+    args = cl.parse_args(["run", "ling33", "--vram-gib", "24"])
+    with pytest.raises(cl.LaunchConfigError, match="host RAM unavailable"):
+        cl._run_facts(args, Path.cwd())
+
+
+def test_selected_gpu_and_live_headroom(monkeypatch):
+    calls = []
+    monkeypatch.setattr(cl, "_probe", lambda cmd: calls.append(cmd) or "GPU-ab, 12.0, 32768, 20480")
+    monkeypatch.setattr(cl, "_run_host_memory", lambda: (512, 108, 300))
+    monkeypatch.setattr(cl, "_run_storage", lambda path, h, uuid: h)
+    monkeypatch.setattr(cl, "_run_flags", lambda: FULL)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "3,2")
+    h = cl._run_facts(cl.parse_args(["run", "ling33"]), Path.cwd())
+    assert "--id=3" in calls[0] and h.sm == 120 and h.free == 20
+    assert cl.select_optimal_sku(h, LING).sku == XS
+    h = cl._run_facts(cl.parse_args(["run", "ling33", "--vram-gib", "24"]), Path.cwd())
+    assert (h.vram, h.free, h.sm) == (24, 20, 120)
+
+
+def test_doctor_optional_notice(monkeypatch, capsys):
+    monkeypatch.setattr(cl, "_host_arch", lambda: "x86_64")
+    monkeypatch.setattr(cl, "_run_flags", lambda: FULL - {"sha_ni"})
+    monkeypatch.setattr(cl, "_probe", lambda cmd: None)
+    monkeypatch.setattr(cl, "_has_vulkan_loader", lambda os_name: True)
+    cl.main(["doctor", "--backend", "vulkan"])
+    assert "CHONK-W202" in capsys.readouterr().out
+    monkeypatch.setattr(cl, "_run_facts", lambda *_: replace(LINUX, flags=FULL - {"sha_ni"}))
+    assert cl.main(["run", "ling33", "--dry-run", "--ram-gib", "256", "--threads", "8"]) == 0
+    assert "CHONK-W202" not in capsys.readouterr().err
+
+
+def test_successful_run_with_mocked_server(monkeypatch, capsys):
+    started = []
+    monkeypatch.setattr(cl, "_run_facts", lambda *_: WIN)
+    monkeypatch.setattr(cl, "_hub_listing", lambda repo: [cl.HubFile("Ling-IQ2_XS.gguf"), cl.HubFile("Ling-IQ2_M.gguf")])
+    monkeypatch.setattr(cl, "_override_compute_cap", lambda **kw: "8.6")
+    monkeypatch.setattr(cl, "read_mem_available_bytes", lambda: 112 * cl.GIB)
+    monkeypatch.setattr(cl, "preflight_download", lambda hub, plan: None)
+    monkeypatch.setattr(cl, "download_hub_model", lambda hub: started.append(hub.quant))
+    monkeypatch.setattr(cl.subprocess, "run",
+                        lambda cmd, **kwargs: started.append((cmd, kwargs["env"])) or SimpleNamespace(returncode=17))
+    assert cl.main(["run", "ling33", "--os", "windows", "--threads", "8", "--vram-gib", "24"]) == 17
+    assert started[0] == XS and len(started) == 2
+    cmd, env = started[1]
+    assert env["CHONK_PIN_BUDGET_GIB"] == "56.25" and env["CHONK_NVME_DIRECT_DECODE"] == "1"
+    assert cmd[cmd.index("-lm") + 1] == "auto"
+    assert "CHONK-E102" in capsys.readouterr().err
+
+
+
+def test_inherited_limits_and_mmap(monkeypatch, capsys):
+    monkeypatch.setenv("CHONK_PIN_BUDGET_GIB", "12")
+    monkeypatch.setenv("CHONK_NVME_QD", "2")
+    monkeypatch.setattr(cl, "_run_facts", lambda *_: replace(WIN, bus="sata"))
+    args = ["run", "ling33", "--dry-run", "--ram-gib", "128", "--os", "windows", "--threads", "8", "--json"]
+    assert cl.main(args) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert float(data["env"]["CHONK_PIN_BUDGET_GIB"]) == 12
+    assert data["env"]["CHONK_NVME_QD"] == "2"
+    assert cl.main(args + ["--disk-stream", "--moe-cache-host-mib", "8192", "--nvme-direct-decode", "off"]) == 0
+    out, err = capsys.readouterr()
+    assert "[CHONK-E103] ERROR" in err and json.loads(out)["memory_plan"]
+
+
+def test_default_offline_preview(capsys):
+    assert cl.main(["run", "ling33", "--dry-run", "--os", "linux", "--threads", "8"]) == 0
+    out = capsys.readouterr()
+    lines = [x for x in out.err.splitlines() if x.startswith(("[chonk] Model ", "[chonk] Memory:", "[chonk] API "))]
+    assert len(lines) == 3 and "offline pack default" in lines[0]
+    assert all(x.isascii() and len(x) <= 96 for x in lines)
+
+
+@pytest.mark.parametrize("flags", [["-c", "0"], ["-c", "-1"], ["-np", "2", "-c", "1"]])
+def test_connect_rejects_invalid_context(flags, capsys):
+    assert cl.main(["connect", "claude-code", *flags]) == 2
+    assert not capsys.readouterr().out
+
+
+def test_connect_slot_context(capsys):
+    assert cl.main(["connect", "claude-code", "-c", "16384", "-np", "2", "--os", "linux"]) == 0
+    assert "export CLAUDE_CODE_MAX_CONTEXT_TOKENS=8192" in capsys.readouterr().out
