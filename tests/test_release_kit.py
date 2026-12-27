@@ -94,11 +94,14 @@ def test_release_workflow_yaml_and_schema() -> None:
 
     dispatch_inputs = triggers["workflow_dispatch"]["inputs"]
     assert set(dispatch_inputs) == {"release_tag", "draft_release", "cuda_fa_quants"}
+    assert dispatch_inputs["cuda_fa_quants"]["default"] == "all"
 
     env = data["env"]
     assert env["LLAMA_CPP_BASE_SHA"] == "5090ef2882aa8c665218b633b840ef48afd186c0"
     assert env["CUDA_ARCHS"] == "75;80;86;89;120a-real"
     assert env["CUDA_VERSION"].startswith("12.8")
+    assert env["SCCACHE_VERSION"] == "v0.23.0"
+    assert env["SCCACHE_WIN_SHA256"] == "7c206a459043cedd80071427ab405001db4dc839fef9eb39989f24246d3d201e"
 
     jobs = data["jobs"]
     assert {"resolve-config", "build", "release"}.issubset(jobs.keys())
@@ -446,7 +449,7 @@ def test_roadmap_doc_clean_and_readme_links_valid() -> None:
 
 
 def test_release_workflow_engine_p0_p1_gates() -> None:
-    """Verify the engine patch, commit pin, sm_120a TC, NCCL off, --threads 0, licenses and bundle info."""
+    """Verify the engine patch, commit pin, sm_120a TC, NCCL off, --threads 2, licenses and bundle info."""
     patch_file = ROOT / "patches" / "chonk-v2.4.patch"
     assert patch_file.is_file() and patch_file.stat().st_size > 1_000_000
 
@@ -460,9 +463,50 @@ def test_release_workflow_engine_p0_p1_gates() -> None:
     step_runs = "\n".join(s.get("run", "") for s in build_steps)
     assert "-DCHONK_SM120A_MXFP4_TC=ON" in step_runs
     assert "-DCMAKE_DISABLE_FIND_PACKAGE_NCCL=ON" in step_runs
-    assert "-DCMAKE_CUDA_FLAGS=--threads 0" in step_runs
     assert "-DLLAMA_BUILD_COMMIT=" in step_runs
     assert "engine_commit=" in step_runs
+    assert "--threads 0" not in step_runs
+
+    steps = {s["name"]: s for s in build_steps if "name" in s}
+    quants = "${{ needs.resolve-config.outputs.cuda_fa_quants == 'all' && 'all' || 'rc' }}"
+    for tool, platform, path in (("ccache", "Linux", "~/.ccache"), ("sccache", "Windows", r"C:\sccache")):
+        cache = steps[f"Cache {tool} ({platform})"]
+        assert cache["if"] == f"matrix.platform == '{platform.lower()}'"
+        assert cache["uses"] == "actions/cache@v4"
+        assert cache["with"]["path"] == path
+        base = tool + "-v2-${{ matrix.target }}-${{ env.LLAMA_CPP_BASE_SHA }}-"
+        patch = base + "${{ hashFiles('patches/chonk-v2.4.patch') }}-"
+        assert cache["with"]["key"] == patch + quants
+        assert cache["with"]["restore-keys"].splitlines() == [patch, base]
+
+    cache_size = "${{ matrix.backend == 'cuda' && '3G' || '500M' }}"
+    linux = steps["Configure and build (Linux)"]
+    assert '--cmake-arg "-DCMAKE_CUDA_FLAGS=--threads 2"' in linux["run"]
+    assert linux["env"]["CCACHE_MAXSIZE"] == cache_size
+    assert linux["env"]["CCACHE_COMPRESS"] == "1"
+    assert linux["env"]["CCACHE_COMPRESSLEVEL"] == "6"
+    assert linux["env"]["CCACHE_SLOPPINESS"] == "time_macros,include_file_mtime"
+    assert "ccache --zero-stats" in linux["run"]
+
+    install = steps["Install sccache (Windows)"]
+    assert install["if"] == "matrix.platform == 'windows'"
+    assert "Get-FileHash" in install["run"] and "$env:SCCACHE_WIN_SHA256" in install["run"]
+
+    windows = steps["Configure and build (Windows)"]
+    assert windows["env"]["SCCACHE_DIR"] == r"C:\sccache"
+    assert windows["env"]["SCCACHE_CACHE_SIZE"] == cache_size
+    assert windows["env"]["SCCACHE_IDLE_TIMEOUT"] == "0"
+    cuda, vulkan = windows["run"].split(") else (")
+    for build in (cuda, vulkan):
+        assert "-DCMAKE_POLICY_DEFAULT_CMP0141=NEW" in build
+        assert '"-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=" ^' in build
+        assert "-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded" not in build
+        assert "-DCMAKE_C_COMPILER_LAUNCHER=sccache" in build
+        assert "-DCMAKE_CXX_COMPILER_LAUNCHER=sccache" in build
+    assert "-DCMAKE_CUDA_COMPILER_LAUNCHER=sccache" in cuda
+    assert '"-DCMAKE_CUDA_FLAGS=--threads 2"' in cuda
+    assert "sccache --stop-server" in windows["run"]
+
     # P0.5 license packaging: both Linux and Windows archives must bundle MIT LICENSE + upstream llama.cpp LICENSE
     linux_pkg = next(s["run"] for s in build_steps if s.get("name") == "Stage and package bundle (Linux)")
     win_pkg = next(s["run"] for s in build_steps if s.get("name") == "Stage and package bundle (Windows)")

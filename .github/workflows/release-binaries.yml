@@ -29,6 +29,8 @@ env:
   CUDA_VERSION: "12.8.0"
   CUDA_ARCHS: "75;80;86;89;120a-real"
   VULKAN_VERSION: "1.4.357.0"
+  SCCACHE_VERSION: "v0.23.0"
+  SCCACHE_WIN_SHA256: "7c206a459043cedd80071427ab405001db4dc839fef9eb39989f24246d3d201e"
 
 jobs:
   resolve-config:
@@ -158,9 +160,10 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.ccache
-          key: ccache-${{ matrix.target }}-${{ env.LLAMA_CPP_BASE_SHA }}-${{ hashFiles('patches/chonk-v2.4.patch') }}
+          key: ccache-v2-${{ matrix.target }}-${{ env.LLAMA_CPP_BASE_SHA }}-${{ hashFiles('patches/chonk-v2.4.patch') }}-${{ needs.resolve-config.outputs.cuda_fa_quants == 'all' && 'all' || 'rc' }}
           restore-keys: |
-            ccache-${{ matrix.target }}-${{ env.LLAMA_CPP_BASE_SHA }}-
+            ccache-v2-${{ matrix.target }}-${{ env.LLAMA_CPP_BASE_SHA }}-${{ hashFiles('patches/chonk-v2.4.patch') }}-
+            ccache-v2-${{ matrix.target }}-${{ env.LLAMA_CPP_BASE_SHA }}-
 
       - name: Install build tools (Linux)
         if: matrix.platform == 'linux'
@@ -195,6 +198,16 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get install -y --no-install-recommends libvulkan-dev
+
+      - name: Cache sccache (Windows)
+        if: matrix.platform == 'windows'
+        uses: actions/cache@v4
+        with:
+          path: C:\sccache
+          key: sccache-v2-${{ matrix.target }}-${{ env.LLAMA_CPP_BASE_SHA }}-${{ hashFiles('patches/chonk-v2.4.patch') }}-${{ needs.resolve-config.outputs.cuda_fa_quants == 'all' && 'all' || 'rc' }}
+          restore-keys: |
+            sccache-v2-${{ matrix.target }}-${{ env.LLAMA_CPP_BASE_SHA }}-${{ hashFiles('patches/chonk-v2.4.patch') }}-
+            sccache-v2-${{ matrix.target }}-${{ env.LLAMA_CPP_BASE_SHA }}-
 
       - name: Cache CUDA 12.8 Toolkit (Windows)
         if: matrix.target == 'windows-x64-cuda'
@@ -273,6 +286,32 @@ jobs:
         shell: pwsh
         run: choco install ninja -y --no-progress
 
+      - name: Install sccache (Windows)
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = $env:SCCACHE_VERSION
+          $name = "sccache-$ver-x86_64-pc-windows-msvc"
+          $url = "https://github.com/mozilla/sccache/releases/download/$ver/$name.zip"
+          $zip = Join-Path $env:RUNNER_TEMP "$name.zip"
+          $extractDir = Join-Path $env:RUNNER_TEMP $name
+          $sccacheBin = "C:\sccache-bin"
+          try {
+            curl.exe -fsSL -o $zip $url
+            if ($LASTEXITCODE -ne 0) { throw "Failed to download sccache $ver" }
+            $sha = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($sha -cne $env:SCCACHE_WIN_SHA256) { throw "SHA-256 mismatch for sccache $ver" }
+            Expand-Archive -LiteralPath $zip -DestinationPath $extractDir
+            New-Item -ItemType Directory -Force -Path $sccacheBin | Out-Null
+            Copy-Item -LiteralPath "$extractDir\$name\sccache.exe" -Destination $sccacheBin -Force
+          } finally {
+            Remove-Item -LiteralPath $zip, $extractDir -Recurse -Force -ErrorAction SilentlyContinue
+          }
+          & "$sccacheBin\sccache.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw "Failed to run sccache $ver" }
+          $sccacheBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
       - name: Checkout pinned llama.cpp base and verify SHA
         shell: bash
         run: |
@@ -305,6 +344,10 @@ jobs:
         shell: bash
         env:
           CUDA_FA_QUANTS: ${{ needs.resolve-config.outputs.cuda_fa_quants }}
+          CCACHE_MAXSIZE: ${{ matrix.backend == 'cuda' && '3G' || '500M' }}
+          CCACHE_COMPRESS: "1"
+          CCACHE_COMPRESSLEVEL: "6"
+          CCACHE_SLOPPINESS: "time_macros,include_file_mtime"
         run: |
           set -euo pipefail
           export CCACHE_DIR="$HOME/.ccache"
@@ -318,24 +361,37 @@ jobs:
             args+=(--cuda-archs "$CUDA_ARCHS"
                    --cmake-arg -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
                    --cmake-arg -DCMAKE_DISABLE_FIND_PACKAGE_NCCL=ON
-                   --cmake-arg "-DCMAKE_CUDA_FLAGS=--threads 0"
+                   --cmake-arg "-DCMAKE_CUDA_FLAGS=--threads 2"
                    --cmake-arg -DCHONK_SM120A_MXFP4_TC=ON)
           else
             args+=(--vulkan)
           fi
+          ccache --zero-stats || true
           ./scripts/build_linux_cuda.sh "${args[@]}"
           ccache --show-stats || true
 
       - name: Configure and build (Windows)
         if: matrix.platform == 'windows'
         shell: cmd
+        env:
+          SCCACHE_DIR: C:\sccache
+          SCCACHE_CACHE_SIZE: ${{ matrix.backend == 'cuda' && '3G' || '500M' }}
+          SCCACHE_IDLE_TIMEOUT: "0"
         run: |
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64 || exit /b 1
+          if not exist "%SCCACHE_DIR%" mkdir "%SCCACHE_DIR%" || exit /b 1
+          sccache --start-server || exit /b 1
+          sccache --zero-stats || exit /b 1
           rem cmd expands %VAR% when it parses a whole ( ) block, so pass every flag literally
           rem and never set a variable inside the blocks below.
           if "${{ matrix.backend }}"=="cuda" (
             cmake -S llama_src -B build -G "Ninja Multi-Config" ^
               "-DLLAMA_BUILD_COMMIT=%CHONK_ENGINE_COMMIT%" ^
+              -DCMAKE_POLICY_DEFAULT_CMP0141=NEW ^
+              "-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=" ^
+              -DCMAKE_C_COMPILER_LAUNCHER=sccache ^
+              -DCMAKE_CXX_COMPILER_LAUNCHER=sccache ^
+              -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache ^
               -DCHONK_SM120A_MXFP4_TC=ON ^
               -DLLAMA_CURL=OFF ^
               -DLLAMA_OPENSSL=OFF ^
@@ -353,11 +409,15 @@ jobs:
               -DGGML_AVX512_BF16=OFF ^
               -DGGML_CUDA=ON ^
               "-DCMAKE_CUDA_ARCHITECTURES=%CUDA_ARCHS%" ^
-              "-DCMAKE_CUDA_FLAGS=--threads 0" ^
+              "-DCMAKE_CUDA_FLAGS=--threads 2" ^
               "-DGGML_CUDA_FA_QUANTS=${{ needs.resolve-config.outputs.cuda_fa_quants }}" || exit /b 1
           ) else (
             cmake -S llama_src -B build -G "Ninja Multi-Config" ^
               "-DLLAMA_BUILD_COMMIT=%CHONK_ENGINE_COMMIT%" ^
+              -DCMAKE_POLICY_DEFAULT_CMP0141=NEW ^
+              "-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=" ^
+              -DCMAKE_C_COMPILER_LAUNCHER=sccache ^
+              -DCMAKE_CXX_COMPILER_LAUNCHER=sccache ^
               -DLLAMA_CURL=OFF ^
               -DLLAMA_OPENSSL=OFF ^
               -DLLAMA_BUILD_TESTS=OFF ^
@@ -377,6 +437,8 @@ jobs:
           set /A NINJA_JOBS=%NUMBER_OF_PROCESSORS%-1
           if %NINJA_JOBS% LSS 1 set NINJA_JOBS=1
           cmake --build build --config Release --target llama-server llama-cli llama-perplexity -j %NINJA_JOBS% || exit /b 1
+          sccache --show-stats || ver >nul
+          sccache --stop-server || ver >nul
 
       - name: Verify SM120a CUDA configuration (Linux and Windows)
         if: matrix.backend == 'cuda'
