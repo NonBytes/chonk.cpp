@@ -428,7 +428,10 @@
     "test-chonk-linux-reader-register",
     "test-chonk-linux-reader-submit",
     "test-chonk-linux-reader-zero",
-    "test-chonk-fast-startup"
+    "test-chonk-fast-startup",
+    "test-chonk-union-direct",
+    "test-chonk-union-oracle",
+    "test-chonk-union-off"
   ],
   "build_targets": [
     "test-chonk-prefill",
@@ -951,6 +954,48 @@
       ],
       "flags": [
         "CHONK_FAST_STARTUP"
+      ],
+      "required_receipts": []
+    },
+    {
+      "slot": "17",
+      "milestone": "v2.6",
+      "max_upstream_files": 4,
+      "max_upstream_add": 48,
+      "max_upstream_del": 8,
+      "allowed_upstream_paths": [
+        "common/speculative.cpp",
+        "src/llama-context.cpp",
+        "src/models/bailingmoe3.cpp",
+        "tools/server/server-context.cpp"
+      ],
+      "upstream_file_budgets": {
+        "common/speculative.cpp": {
+          "add": 7,
+          "del": 1
+        },
+        "src/llama-context.cpp": {
+          "add": 9,
+          "del": 0
+        },
+        "src/models/bailingmoe3.cpp": {
+          "add": 17,
+          "del": 2
+        },
+        "tools/server/server-context.cpp": {
+          "add": 15,
+          "del": 5
+        }
+      },
+      "added_engine_files": [],
+      "running_added_count": 211,
+      "new_ctests": [
+        "test-chonk-union-direct",
+        "test-chonk-union-oracle",
+        "test-chonk-union-off"
+      ],
+      "flags": [
+        "CHONK_SPEC_UNION_ORACLE"
       ],
       "required_receipts": []
     }
