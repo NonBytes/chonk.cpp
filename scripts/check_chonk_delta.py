@@ -86,8 +86,16 @@ def parse_patch(data):
     return files
 
 
+def upstream_paths(manifest, slots):
+    paths = manifest["upstream_allowlist"].copy()
+    for slot in slots:
+        paths.extend(slot.get("added_upstream_paths", []))
+    require(len(paths) == len(set(paths)), "duplicate upstream path")
+    return paths
+
+
 def inventory(files, manifest, slots):
-    exact({p for p, f in files.items() if not f.added}, manifest["upstream_allowlist"], "upstream paths")
+    exact({p for p, f in files.items() if not f.added}, upstream_paths(manifest, slots), "upstream paths")
     added = {p for p, f in files.items() if f.added}
     for path in added:
         require(path.startswith(tuple(manifest["new_file_prefixes"])), f"unapproved new file: {path}")
@@ -133,7 +141,8 @@ def apply_edits(base_lines, edits):
 def patch_stats(before, after, paths, base_repo=None, base_commit=None):
     stats = {}
     for path in paths:
-        old, new = before[path].edits, after[path].edits
+        old = before[path].edits if path in before else []
+        new = after[path].edits
         if old == new:
             continue
         if base_repo is not None and base_commit:
@@ -186,7 +195,7 @@ def engine(ref, pin, cwd=None):
 
 
 def directory_pair(base, head, manifest, slots):
-    paths = set(manifest["upstream_allowlist"])
+    paths = set(upstream_paths(manifest, slots))
     existing = set(manifest["baseline_added_paths"])
     for slot in slots[:-1]:
         existing.update(slot["added_engine_files"])
@@ -213,6 +222,8 @@ def directory_pair(base, head, manifest, slots):
         require(result.returncode == 1, f"cannot compare {name}: {result.stderr}")
         add, delete, _ = result.stdout.split("\t", 2)
         stats[name] = int(add), int(delete)
+    missing = sorted(set(slots[-1].get("added_upstream_paths", [])) - stats.keys())
+    require(not missing, f"upstream paths: missing {missing}")
     check_budget(stats, slots[-1])
     return {name: File(name not in paths, new[name].read_text(encoding="utf-8"), [])
             for name in paths | existing | set(slots[-1]["added_engine_files"])}
@@ -429,6 +440,7 @@ def main():
     baseline = args.slot == "baseline"
     require(baseline or args.slot in ids, f"unknown slot {args.slot}")
     slots = [] if baseline else m["slots"][:ids.index(args.slot) + 1]
+    paths = upstream_paths(m, slots)
     before = None
     if args.patch:
         require(not args.head, "--head requires --base")

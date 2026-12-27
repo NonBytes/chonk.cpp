@@ -427,7 +427,8 @@
     "test-chonk-linux-reader-direct",
     "test-chonk-linux-reader-register",
     "test-chonk-linux-reader-submit",
-    "test-chonk-linux-reader-zero"
+    "test-chonk-linux-reader-zero",
+    "test-chonk-fast-startup"
   ],
   "build_targets": [
     "test-chonk-prefill",
@@ -478,7 +479,8 @@
     "test-chonk-prefetch-credit",
     "test-chonk-spec-union",
     "test-chonk-expert-pack",
-    "test-chonk-linux-reader"
+    "test-chonk-linux-reader",
+    "test-chonk-fast-startup"
   ],
   "slots": [
     {
@@ -836,6 +838,119 @@
       ],
       "flags": [
         "CHONK_NVME_READ_FIXED"
+      ],
+      "required_receipts": []
+    },
+    {
+      "slot": "16",
+      "milestone": "v2.6",
+      "max_upstream_files": 17,
+      "max_upstream_add": 248,
+      "max_upstream_del": 35,
+      "added_upstream_paths": [
+        "src/llama-ext.h",
+        "src/llama-model-loader.h",
+        "src/llama.cpp"
+      ],
+      "allowed_upstream_paths": [
+        "common/common.cpp",
+        "common/fit.cpp",
+        "common/fit.h",
+        "include/llama.h",
+        "src/llama-context.cpp",
+        "src/llama-context.h",
+        "src/llama-ext.h",
+        "src/llama-model-loader.cpp",
+        "src/llama-model-loader.h",
+        "src/llama-model.cpp",
+        "src/llama-model.h",
+        "src/llama-moe-cache.cpp",
+        "src/llama-moe-cache.h",
+        "src/llama.cpp",
+        "tools/server/server-context.cpp",
+        "tools/server/server-queue.cpp",
+        "tools/server/server-queue.h"
+      ],
+      "upstream_file_budgets": {
+        "common/common.cpp": {
+          "add": 8,
+          "del": 4
+        },
+        "common/fit.cpp": {
+          "add": 2,
+          "del": 0
+        },
+        "common/fit.h": {
+          "add": 1,
+          "del": 0
+        },
+        "include/llama.h": {
+          "add": 2,
+          "del": 0
+        },
+        "src/llama-context.cpp": {
+          "add": 13,
+          "del": 2
+        },
+        "src/llama-context.h": {
+          "add": 1,
+          "del": 0
+        },
+        "src/llama-ext.h": {
+          "add": 1,
+          "del": 0
+        },
+        "src/llama-model-loader.cpp": {
+          "add": 33,
+          "del": 9
+        },
+        "src/llama-model-loader.h": {
+          "add": 7,
+          "del": 2
+        },
+        "src/llama-model.cpp": {
+          "add": 38,
+          "del": 5
+        },
+        "src/llama-model.h": {
+          "add": 4,
+          "del": 0
+        },
+        "src/llama-moe-cache.cpp": {
+          "add": 106,
+          "del": 11
+        },
+        "src/llama-moe-cache.h": {
+          "add": 1,
+          "del": 0
+        },
+        "src/llama.cpp": {
+          "add": 12,
+          "del": 2
+        },
+        "tools/server/server-context.cpp": {
+          "add": 7,
+          "del": 0
+        },
+        "tools/server/server-queue.cpp": {
+          "add": 7,
+          "del": 0
+        },
+        "tools/server/server-queue.h": {
+          "add": 5,
+          "del": 0
+        }
+      },
+      "added_engine_files": [
+        "src/chonk/fast-startup.h",
+        "tests/chonk/test-chonk-fast-startup.cpp"
+      ],
+      "running_added_count": 211,
+      "new_ctests": [
+        "test-chonk-fast-startup"
+      ],
+      "flags": [
+        "CHONK_FAST_STARTUP"
       ],
       "required_receipts": []
     }

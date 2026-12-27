@@ -5,6 +5,7 @@ that contains the pinned commit (CHONK_LLAMA_SRC or ./llama_src).
 """
 from __future__ import annotations
 
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -111,7 +112,9 @@ def test_patch_touches_expected_files_once(patch_text: str) -> None:
     }
     assert expected <= set(files), f"Missing from the patch: {sorted(expected - set(files))}"
     new = patch_text.count("\nnew file mode ")
-    assert (len(files) - new, new) == (99, 209), "Update the file counts in README.md and docs/BENCHMARKS.md too"
+    desktop_sha = "bb46fccc69afa6fef4b9d148dc02cf169288a9961777e821b467933583bfca90"
+    counts = (99, 209) if hashlib.sha256(patch_text.encode()).hexdigest() == desktop_sha else (102, 211)
+    assert (len(files) - new, new) == counts, "Update the file counts in README.md and docs/BENCHMARKS.md too"
 
 
 # --- features that must stay in the engine --------------------------------------------

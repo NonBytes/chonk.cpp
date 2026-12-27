@@ -85,15 +85,15 @@ def test_manifest_and_workflow():
     assert SLOT["slot"] == "05" and SLOT["running_added_count"] == 186
     assert SLOT["max_upstream_files"] == SLOT["max_upstream_add"] == SLOT["max_upstream_del"] == 0
     assert set(M["dead_end_policies"]) == {f"DE-{n:03}" for n in range(1, 23)}
-    assert len(M["required_ctests"]) == len(set(M["required_ctests"])) == 57
-    assert len(M["build_targets"]) == len(set(M["build_targets"])) == 49
+    assert len(M["required_ctests"]) == len(set(M["required_ctests"])) == 58
+    assert len(M["build_targets"]) == len(set(M["build_targets"])) == 50
     assert M["slots"][1]["slot"] == "06" and M["slots"][1]["running_added_count"] == 188
     assert M["slots"][2]["slot"] == "07" and M["slots"][2]["running_added_count"] == 192
     for slot in M["slots"]:
         assert set(slot["new_ctests"]) <= set(M["required_ctests"]) & set(M["build_targets"])
     workflow = WORKFLOW.read_text(encoding="ascii")
     delta.workflow(workflow, M)
-    assert "--slot 15 --workflow" in workflow
+    assert "--slot 16 --workflow" in workflow
     assert "python3 scripts/check_chonk_delta.py --manifest scripts/chonk_delta.json" in workflow
 
 
@@ -113,7 +113,8 @@ def test_live_patch_matches_chonk_delta_manifest():
             "1e07bdbb6491d81c4025ab28e595223fab0feb5c2bce49b4716640c443449fb3": "12",
             "bc75b41c270198f35bd6a38b57bdde63519b01cccd42bdea464a8e076d335487": "13",
             "f5aa10f32d41a1c7d3627d5b75ff6bdb91898a631a5dcf48b71b310581eacada": "14",
-        }.get(digest, "15")
+            "bb46fccc69afa6fef4b9d148dc02cf169288a9961777e821b467933583bfca90": "15",
+        }.get(digest, "16")
         if slot >= "08":
             check_slot_defaults(PATCH.read_bytes().decode(), slot, ROOT / "chonk_launch.py")
         args = [slot, "--launcher", ROOT / "chonk_launch.py"]
@@ -129,6 +130,15 @@ def test_slot_05_preserves_every_upstream_edit():
         base_repo = Path(llama_src) if llama_src else (ROOT / "llama_src")
         if not llama_src and not (base_repo / ".git").exists():
             pytest.skip("Set CHONK_LLAMA_SRC to verify per-slot upstream line budgets against pinned base")
+        slot16 = M["slots"][11]
+        if slot16["added_engine_files"][0] in files:
+            desktop15 = delta.git("show", "d479e7e054d7b487d66f46b80f60a1e5d8c52675:patches/chonk-v2.4.patch",
+                                  cwd=ROOT)
+            prior16 = delta.parse_patch(desktop15)
+            paths = M["upstream_allowlist"] + slot16["added_upstream_paths"]
+            stats = delta.patch_stats(prior16, files, paths, base_repo=base_repo, base_commit=M["base_commit"])
+            delta.check_budget(stats, slot16)
+            files = prior16
         polish15_ref = delta.git("show", "1418d62d5dda1565d4e48834657f065361621e06:patches/chonk-v2.4.patch",
                                  cwd=ROOT)
         prior15_polish = delta.parse_patch(polish15_ref)
@@ -475,16 +485,75 @@ def test_slot_15_export(tmp_path, changes, error):
     check_slot_export(tmp_path, 10, changes, error)
 
 
+def test_slot_16_manifest():
+    prior = MANIFEST.read_bytes().split(b'  "slots": [\n', 1)[1].split(b',\n    {\n      "slot": "16"', 1)[0]
+    assert hashlib.sha256(prior).hexdigest() == "959d4d7661122eb6403c01e3cbe53305a35eeb52918ef5904301058233426d27"
+    slot = M["slots"][11]
+    assert slot["slot"] == "16" and slot["milestone"] == "v2.6"
+    assert slot["running_added_count"] == 211
+    assert slot["added_engine_files"] == ["src/chonk/fast-startup.h", "tests/chonk/test-chonk-fast-startup.cpp"]
+    assert slot["new_ctests"] == ["test-chonk-fast-startup"] and slot["required_receipts"] == []
+    assert slot["flags"] == ["CHONK_FAST_STARTUP"]
+    assert (slot["max_upstream_files"], slot["max_upstream_add"], slot["max_upstream_del"]) == (17, 248, 35)
+    assert slot["added_upstream_paths"] == ["src/llama-ext.h", "src/llama-model-loader.h", "src/llama.cpp"]
+    paths = set(M["upstream_allowlist"] + slot["added_upstream_paths"])
+    assert len(paths) == 102
+    budgets = {
+        "common/common.cpp": {"add": 8, "del": 4},
+        "common/fit.cpp": {"add": 2, "del": 0},
+        "common/fit.h": {"add": 1, "del": 0},
+        "include/llama.h": {"add": 2, "del": 0},
+        "src/llama-context.cpp": {"add": 13, "del": 2},
+        "src/llama-context.h": {"add": 1, "del": 0},
+        "src/llama-ext.h": {"add": 1, "del": 0},
+        "src/llama-model-loader.cpp": {"add": 33, "del": 9},
+        "src/llama-model-loader.h": {"add": 7, "del": 2},
+        "src/llama-model.cpp": {"add": 38, "del": 5},
+        "src/llama-model.h": {"add": 4, "del": 0},
+        "src/llama-moe-cache.cpp": {"add": 106, "del": 11},
+        "src/llama-moe-cache.h": {"add": 1, "del": 0},
+        "src/llama.cpp": {"add": 12, "del": 2},
+        "tools/server/server-context.cpp": {"add": 7, "del": 0},
+        "tools/server/server-queue.cpp": {"add": 7, "del": 0},
+        "tools/server/server-queue.h": {"add": 5, "del": 0},
+    }
+    assert slot["allowed_upstream_paths"] == list(budgets)
+    assert slot["upstream_file_budgets"] == budgets
+
+
+@pytest.mark.parametrize("changes,error", [
+    ({p: (b["add"], b["del"]) for p, b in M["slots"][11]["upstream_file_budgets"].items()}, None),
+    ({"src/llama-ext.h": (2, 0)}, "llama-ext.h: +2/-0"),
+    ({"src/llama-model-loader.h": (7, 3)}, "llama-model-loader.h: +7/-3"),
+    ({"src/llama-moe-cache.cpp": (107, 0)}, "llama-moe-cache.cpp: +107/-0"),
+    ({"src/CMakeLists.txt": (1, 0)}, "disallowed ['src/CMakeLists.txt']"),
+    ({"src/llama.cpp": (0, 0)}, "upstream paths: missing ['src/llama.cpp']"),
+])
+def test_slot_16_export(tmp_path, changes, error):
+    check_slot_export(tmp_path, 11, changes, error)
+
+
+def upstream_block(path, added=1, deleted=0):
+    if not added and not deleted:
+        return ""
+    header = f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
+    return header + f"@@ -1,{deleted + 1} +1,{added + 1} @@\n before\n" + "-old\n" * deleted + "+new\n" * added
+
+
 def slot_patch(index):
     slots = M["slots"][1:index + 1]
     flags = [flag for slot in slots for flag in slot["flags"]]
-    return candidate(*flags) + "".join(block(path) for slot in slots for path in slot["added_engine_files"])
+    upstream = "".join(upstream_block(path) for slot in slots for path in slot.get("added_upstream_paths", []))
+    return candidate(*flags) + upstream + "".join(block(path) for slot in slots for path in slot["added_engine_files"])
 
 
 def check_slot_export(tmp_path, index, changes, error):
     slot = M["slots"][index]
     before, after = slot_patch(index - 1), slot_patch(index)
     for path, (added, deleted) in changes.items():
+        if path in slot.get("added_upstream_paths", []):
+            after = after.replace(upstream_block(path), upstream_block(path, added, deleted))
+            continue
         original = block(path, added=False)
         before = before.replace(original, block(path, "after\n" + "old\n" * deleted, False))
         after = after.replace(original, block(path, "after\n" + "new\n" * added, False))
@@ -496,7 +565,8 @@ def check_slot_export(tmp_path, index, changes, error):
     if error:
         assert error in result.stderr
     else:
-        assert f"PASS slot {slot['slot']}: 99 upstream, {slot['running_added_count']} added" in result.stdout
+        count = 99 + sum(len(s.get("added_upstream_paths", [])) for s in M["slots"][:index + 1])
+        assert f"PASS slot {slot['slot']}: {count} upstream, {slot['running_added_count']} added" in result.stdout
         if slot["slot"] >= "08":
             check_slot_defaults(after, slot["slot"])
 
@@ -523,7 +593,7 @@ def test_slot_13_zero_is_a_nonempty_path():
     (3, "CHONK_HOST_RESERVATIONS"), (4, "CHONK_TIER_ENGINE"), (5, "CHONK_PREFILL_TIER"), (6, "CHONK_PREDICTIVE_BUDGET"),
     (7, "CHONK_SPEC_UNION"), (8, "CHONK_EXPERT_PACK"),
     (9, "CHONK_MMVQ_STRIP"), (9, "CHONK_CSA_INDIRECT"),
-    (10, "CHONK_NVME_READ_FIXED"),
+    (10, "CHONK_NVME_READ_FIXED"), (11, "CHONK_FAST_STARTUP"),
 ])
 @pytest.mark.parametrize("source", ["registry", "engine", "launcher"])
 def test_slot_default_on(tmp_path, index, flag, source):
@@ -661,6 +731,13 @@ def test_patch_stats_preserves_form_feed(monkeypatch):
     assert delta.patch_stats(before, after, [FIRST], ROOT, M["base_commit"]) == {FIRST: (1, 1)}
 
 
+def test_slot_16_new_upstream_against_base(monkeypatch):
+    path = "src/llama-model-loader.h"
+    monkeypatch.setattr(delta, "git", lambda *args, **kwargs: "before\nold\nold\n")
+    after = delta.parse_patch(upstream_block(path, 7, 2))
+    assert delta.patch_stats({}, after, [path], ROOT, M["base_commit"]) == {path: (7, 2)}
+
+
 def test_upstream_line_budget(tmp_path):
     bad = candidate().replace(block(FIRST, added=False), block(FIRST, "after\nextra", False))
     run(tmp_path, bad, error="+1/-0")
@@ -727,16 +804,28 @@ def test_seed_and_thresholds():
     assert mutants.self_test()["passed"]
 
 
-def test_materialized_engine_pair(tmp_path):
+@pytest.mark.parametrize("index", [0, 11])
+def test_materialized_engine_pair(tmp_path, index):
     base, head = tmp_path / "a", tmp_path / "b"
-    for root, source in ((base, baseline()), (head, candidate())):
+    slot = M["slots"][index]
+    for root, source in ((base, slot_patch(index - 1) if index else baseline()), (head, slot_patch(index))):
         for name, file in delta.parse_patch(source).items():
             path = root / name
             path.parent.mkdir(exist_ok=True, parents=True)
             path.write_text(file.text + "\n", newline="\n")
-    args = ["--base", base, "--head", head, "--slot", "05"]
+    for name in slot.get("added_upstream_paths", []):
+        (base / name).write_text("before\n", newline="\n")
+    args = ["--base", base, "--head", head, "--slot", slot["slot"]]
     result = invoke(*args)
     assert result.returncode == 0, result.stderr
+    if index == 11:
+        (head / "src/llama-ext.h").write_text("before\n", newline="\n")
+        result = invoke(*args)
+        assert result.returncode == 1 and "upstream paths: missing ['src/llama-ext.h']" in result.stderr
+        (head / "src/llama-ext.h").write_text("before\nextra\nextra\n", newline="\n")
+        result = invoke(*args)
+        assert result.returncode == 1 and "llama-ext.h: +2/-0" in result.stderr
+        return
     (head / FIRST).write_text("after\nextra\n", newline="\n")
     result = invoke(*args)
     assert result.returncode == 1 and "+1/-0" in result.stderr
