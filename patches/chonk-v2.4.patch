@@ -42338,10 +42338,10 @@ index 0000000000000000000000000000000000000000..810bb43eab3ac0f17bdce01cba5300d1
 +#endif
 diff --git a/src/chonk/chonk-env-registry.inc b/src/chonk/chonk-env-registry.inc
 new file mode 100644
-index 0000000000000000000000000000000000000000..91e65a1f9b58acfce42b498a307fda3e2e4b68c7
+index 0000000000000000000000000000000000000000..8f64e72fa0f558e02fefa3bb43994fafed54952a
 --- /dev/null
 +++ b/src/chonk/chonk-env-registry.inc
-@@ -0,0 +1,429 @@
+@@ -0,0 +1,430 @@
 +#ifndef CHONK_ENV_ENTRY
 +#define CHONK_ENV_ENTRY(name, type, defval, bounds, owner, dead_end_ref)
 +#define CHONK_ENV_ENTRY_DEFINED_LOCALLY 1
@@ -42435,6 +42435,7 @@ index 0000000000000000000000000000000000000000..91e65a1f9b58acfce42b498a307fda3e
 +CHONK_ENV_ENTRY("CHONK_DUAL_PIPE_WIDE_TOKENS", "int", "0", "0..127", "engine", "NONE")
 +CHONK_ENV_ENTRY("CHONK_ESE_GROUPED_MMVQ", "bool", "0", "0..1", "cuda", "DE-021")
 +CHONK_ENV_ENTRY("CHONK_EXPERT_PACK", "path", "", "free", "engine", "NONE")
++CHONK_ENV_ENTRY("CHONK_EXPERT_PACK_VERIFY_STARTUP", "bool", "0", "0..1", "engine", "NONE")
 +CHONK_ENV_ENTRY("CHONK_EXSPEC_FIXED_K", "int", "-1", "-1..3", "speculative", "NONE")
 +CHONK_ENV_ENTRY("CHONK_FAST_ALLOW_UNVERIFIED_ROUTER", "bool", "0", "0..1", "engine", "NONE")
 +CHONK_ENV_ENTRY("CHONK_FAST_PSR", "bool", "0", "0..1", "engine", "NONE")
@@ -48390,10 +48391,10 @@ index 0000000000000000000000000000000000000000..32ce49406bb6fc78967c9308bd60138c
 +} // namespace chonk
 diff --git a/src/chonk/expert-pack.h b/src/chonk/expert-pack.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..0cfe233747e77d350dfbb316424f670c1ab955e2
+index 0000000000000000000000000000000000000000..950fc1eeb9da0d07cf9551450736ae75ccd0e45f
 --- /dev/null
 +++ b/src/chonk/expert-pack.h
-@@ -0,0 +1,652 @@
+@@ -0,0 +1,698 @@
 +#pragma once
 +
 +#include "ggml.h"
@@ -48612,7 +48613,7 @@ index 0000000000000000000000000000000000000000..0cfe233747e77d350dfbb316424f670c
 +    std::vector<Row> rows_;
 +    std::vector<u8> index;
 +    u64 hashes=0, end=0, largest=0;
-+    bool enabled=false, merge=false;
++    bool enabled=false, merge=false, verify_startup=false;
 +    void load(const std::string & path, const std::vector<Source> & sources, const Live & live) {
 +        check(!path.empty() && !sources.empty() && sources.size()<65536);
 +        File pack(path);
@@ -48705,13 +48706,24 @@ index 0000000000000000000000000000000000000000..0cfe233747e77d350dfbb316424f670c
 +        std::fill(index.begin()+112,index.begin()+144,0);
 +        check(std::memcmp(sha(index.data(),start).data(),&h[112],32)==0 &&
 +              std::memcmp(sha(index.data()+A,40*sources.size()).data(),&h[80],32)==0);
-+        std::vector<u8> buf(M), expected(M);
++        std::vector<u8> buf, expected;
++        if (verify_startup) {
++            buf.resize(M);
++            expected.resize(M);
++        }
 +        for (size_t s=0; s<files.size(); ++s) {
 +            const auto * p=index.data()+A+40*s;
-+            check(le(p)==sources[s].size && std::memcmp(files[s].hash(buf).data(),p+8,32)==0);
++            check(le(p)==sources[s].size);
++            if (verify_startup) {
++                check(std::memcmp(files[s].hash(buf).data(),p+8,32)==0);
++            }
 +        }
 +        const bool permuted=le(&h[12],4)==1;
 +        bool moved=false;
++        std::vector<u8> shard_checked;
++        if (!verify_startup) {
++            shard_checked.assign(files.size(),0);
++        }
 +        u64 b=0, chunk=0, off=start;
 +        for (size_t i=0; i<r; ++i) {
 +            Row & row=rows_[i];
@@ -48725,6 +48737,10 @@ index 0000000000000000000000000000000000000000..0cfe233747e77d350dfbb316424f670c
 +                check(le(t,4)==p.shard && le(t+4,4)==p.ordinal && le(t+8,4)==p.type && !le(t+12,4) &&
 +                      le(t+16)==p.x && le(t+24)==p.y && le(t+32)==row.experts && le(t+40)==p.base &&
 +                      le(t+48)==p.stride && le(t+56)==p.rel);
++                auto it=live.find({row.layer,p.role});
++                if (it!=live.end()) {
++                    check(it->second && ggml_nbytes(it->second)==p.stride*p.experts);
++                }
 +            }
 +            if (permuted) { row.slot_of.assign(row.experts,UINT32_MAX); }
 +            for (u32 pos=0; pos<row.experts; ++pos,++b,off+=row.width) {
@@ -48736,25 +48752,51 @@ index 0000000000000000000000000000000000000000..0cfe233747e77d350dfbb316424f670c
 +                    row.slot_of[e]=pos;
 +                    moved|=e!=pos;
 +                } else { check(e==pos); }
-+                for (size_t c=0; c<row.width; c+=M,++chunk) {
-+                    const size_t len=(std::min)(M,size_t(row.width-c));
-+                    pack.read(off+c,buf.data(),len);
-+                    check(std::memcmp(sha(buf.data(),len).data(),index.data()+hashes+32*chunk,32)==0);
-+                    std::fill_n(expected.data(),len,0);
-+                    for (const auto & p:row.part) {
-+                        const size_t l=(std::max)(c,size_t(p.rel)), hix=(std::min)(c+len,size_t(p.rel+p.stride));
-+                        if (hix>l) {
-+                            const size_t off_in_stack=e*p.stride+(l-p.rel);
-+                            files[p.shard].read(p.base+off_in_stack,expected.data()+(l-c),hix-l);
-+                            auto it=live.find({row.layer,p.role});
-+                            if (it!=live.end()) {
-+                                const auto * w=it->second;
-+                                check(ggml_nbytes(w)==p.stride*p.experts &&
-+                                      !std::memcmp(expected.data()+(l-c),static_cast<const u8 *>(w->data)+off_in_stack,hix-l));
++                if (verify_startup) {
++                    for (size_t c=0; c<row.width; c+=M,++chunk) {
++                        const size_t len=(std::min)(M,size_t(row.width-c));
++                        pack.read(off+c,buf.data(),len);
++                        check(std::memcmp(sha(buf.data(),len).data(),index.data()+hashes+32*chunk,32)==0);
++                        std::fill_n(expected.data(),len,0);
++                        for (const auto & p:row.part) {
++                            const size_t l=(std::max)(c,size_t(p.rel)), hix=(std::min)(c+len,size_t(p.rel+p.stride));
++                            if (hix>l) {
++                                const size_t off_in_stack=e*p.stride+(l-p.rel);
++                                files[p.shard].read(p.base+off_in_stack,expected.data()+(l-c),hix-l);
++                                auto it=live.find({row.layer,p.role});
++                                if (it!=live.end()) {
++                                    const auto * w=it->second;
++                                    check(w && w->data && ggml_nbytes(w)==p.stride*p.experts &&
++                                          !std::memcmp(expected.data()+(l-c),static_cast<const u8 *>(w->data)+off_in_stack,hix-l));
++                                }
++                            }
++                        }
++                        check(std::memcmp(buf.data(),expected.data(),len)==0);
++                    }
++                } else {
++                    if (pos==0) {
++                        for (const auto & p:row.part) {
++                            if (shard_checked[p.shard]) { continue; }
++                            shard_checked[p.shard]=1;
++                            const size_t len=(std::min)(size_t(64),size_t(p.stride));
++                            const u64 ds[2]={0,p.stride-len};
++                            const size_t nd=p.stride>len ? 2 : 1;
++                            for (size_t di=0; di<nd; ++di) {
++                                const u64 d=ds[di];
++                                u8 pb[64], sb[64];
++                                pack.read(off+p.rel+d,pb,len);
++                                files[p.shard].read(p.base+e*p.stride+d,sb,len);
++                                check(std::memcmp(pb,sb,len)==0);
++                                auto it=live.find({row.layer,p.role});
++                                if (it!=live.end()) {
++                                    const auto * w=it->second;
++                                    check(w && w->data && ggml_nbytes(w)==p.stride*p.experts &&
++                                          !std::memcmp(sb,static_cast<const u8 *>(w->data)+e*p.stride+d,len));
++                                }
 +                            }
 +                        }
 +                    }
-+                    check(std::memcmp(buf.data(),expected.data(),len)==0);
++                    chunk=plus(chunk,row.chunks);
 +                }
 +            }
 +        }
@@ -48766,6 +48808,8 @@ index 0000000000000000000000000000000000000000..0cfe233747e77d350dfbb316424f670c
 +        try {
 +            const char * opt=std::getenv("CHONK_CPK4_COALESCE");
 +            merge=opt && !std::strcmp(opt,"1");
++            const char * vopt=std::getenv("CHONK_EXPERT_PACK_VERIFY_STARTUP");
++            verify_startup=vopt && !std::strcmp(vopt,"1");
 +            load(path,src,live);
 +            enabled=true;
 +        } catch (...) {
@@ -48775,6 +48819,7 @@ index 0000000000000000000000000000000000000000..0cfe233747e77d350dfbb316424f670c
 +    }
 +    void disable() { enabled=false; }
 +    bool coalesce() const { return merge; }
++    bool strict_startup() const { return verify_startup; }
 +    bool ready() const { return enabled; }
 +    size_t file_size() const { return end; }
 +    size_t max_blob() const { return largest; }
@@ -48989,6 +49034,8 @@ index 0000000000000000000000000000000000000000..0cfe233747e77d350dfbb316424f670c
 +            r.slot_size=g.slot;
 +            r.n_slots=int32_t(g.slots);
 +            r.cfg.qd=int32_t(g.qd);
++            LLAMA_LOG_INFO("[chonk] CPK4 attached (%s)\n",
++                pack.strict_startup() ? "strict-verify" : "fast-open; set CHONK_EXPERT_PACK_VERIFY_STARTUP=1 for full startup hash");
 +        } catch (...) {
 +            pack=Pack{};
 +            bindings.clear();
@@ -111212,10 +111259,10 @@ index 0000000000000000000000000000000000000000..c2d94fe2da38c6c01ba6ec38bd940d72
 +}
 diff --git a/tests/chonk/test-chonk-expert-pack.cpp b/tests/chonk/test-chonk-expert-pack.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..a0c76cabb8e5d470a50324f179c1a40d8b8b704a
+index 0000000000000000000000000000000000000000..c4dd578f65ae2e03d6968a270f5c43427974c428
 --- /dev/null
 +++ b/tests/chonk/test-chonk-expert-pack.cpp
-@@ -0,0 +1,390 @@
+@@ -0,0 +1,578 @@
 +#include "chonk/expert-pack.h"
 +#include "chonk/nvme-direct.h"
 +#include <deque>
@@ -111249,6 +111296,48 @@ index 0000000000000000000000000000000000000000..a0c76cabb8e5d470a50324f179c1a40d
 +    ++checks;
 +}
 +#define TEST(x) expect(bool(x),__LINE__)
++
++struct ScopedEnv {
++    std::string key, old;
++    bool had=false;
++    ScopedEnv(const char * k, const char * v) : key(k) {
++        if (const char * cur=std::getenv(k)) {
++            had=true;
++            old=cur;
++        }
++        set(v);
++    }
++    ~ScopedEnv() { set(had ? old.c_str() : nullptr); }
++    ScopedEnv(const ScopedEnv &) = delete;
++    ScopedEnv & operator=(const ScopedEnv &) = delete;
++private:
++    void set(const char * v) const {
++#ifdef _WIN32
++        _putenv_s(key.c_str(), v ? v : "");
++#else
++        if (v) { setenv(key.c_str(), v, 1); }
++        else { unsetenv(key.c_str()); }
++#endif
++    }
++};
++
++struct TempFile {
++    fs::path path;
++    explicit TempFile(fs::path p) : path(std::move(p)) {}
++    void write(const std::vector<u8> & bytes) const {
++        std::ofstream out(path,std::ios::binary);
++        out.write(reinterpret_cast<const char *>(bytes.data()),std::streamsize(bytes.size()));
++        out.flush();
++        out.close();
++        TEST(out.good());
++    }
++    ~TempFile() {
++        std::error_code ec;
++        fs::remove(path,ec);
++    }
++    TempFile(const TempFile &) = delete;
++    TempFile & operator=(const TempFile &) = delete;
++};
 +
 +static std::string hex(const Digest & d) {
 +    std::ostringstream s;
@@ -111349,7 +111438,7 @@ index 0000000000000000000000000000000000000000..a0c76cabb8e5d470a50324f179c1a40d
 +    void wait(Slot & s) { if (s.busy) { ++waits; s.busy=false; } }
 +};
 +
-+enum class Mode { Good, Short, Cancel, BadChunk, Fail, Full, Gap, Partial, Scaled, Small, Direct };
++enum class Mode { Good, Short, Cancel, BadChunk, Corrupt, Fail, Full, Gap, Partial, Scaled, Small, Direct };
 +
 +static void exercise(Pack base, const FakeModel & m, const std::string & path, Mode mode) {
 +    auto bindings=bind_model(base,m);
@@ -111467,6 +111556,9 @@ index 0000000000000000000000000000000000000000..a0c76cabb8e5d470a50324f179c1a40d
 +        TEST(!issued && !stats.attempted && fallback==req.size() && base.ready());
 +    } else if (mode==Mode::Small) {
 +        TEST(issued==(base.coalesce() ? 3u : 9u) && stats.packed==9 && fallback==9 && base.ready());
++    } else if (mode==Mode::Corrupt) {
++        TEST(!base.ready() && stats.rejected>0 && stats.rejected_bytes>0 && fallback>=3 && stats.packed<12);
++        TEST(!engine.in_flight_count());
 +    } else {
 +        TEST(!base.ready() && fallback==req.size() && !stats.packed);
 +        TEST(!engine.in_flight_count());
@@ -111475,26 +111567,74 @@ index 0000000000000000000000000000000000000000..a0c76cabb8e5d470a50324f179c1a40d
 +}
 +
 +static void test_fixture(const fs::path & dir, int count, bool direct) {
++    ScopedEnv default_fast("CHONK_EXPERT_PACK_VERIFY_STARTUP", nullptr);
 +    FakeModel m(dir,count);
 +    auto path=(dir/"model.cpk4").string();
 +    Pack pack;
 +    TEST(!pack.open((dir/"absent.cpk4").string(),m.src));
-+    TEST(!pack.ready());
++    TEST(!pack.ready() && !pack.strict_startup());
 +    if (count==2) {
 +        auto reversed=m.src;
 +        std::reverse(reversed.begin(),reversed.end());
 +        TEST(!pack.open(path,reversed));
 +    }
-+    TEST(pack.open(path,m.src) && pack.ready());
++    TEST(pack.open(path,m.src) && pack.ready() && !pack.strict_startup());
 +    TEST(pack.rows().size()==4 && pack.max_blob()==3538944);
++    for (const char * val : {"", "0", "2", "true", "01"}) {
++        ScopedEnv non_strict("CHONK_EXPERT_PACK_VERIFY_STARTUP", val);
++        Pack p;
++        TEST(p.open(path,m.src) && p.ready() && !p.strict_startup());
++    }
++    auto live_tensor=[&](u32 layer, u32 role) -> ggml_tensor * {
++        const auto & l=m.layers.at(layer);
++        return role==0 ? l.ffn_gate_exps : role==1 ? l.ffn_up_exps : l.ffn_down_exps;
++    };
 +    auto & weight=m.layers[6].ffn_gate_exps;
 +    Live live;
 +    live[{6,0}]=weight;
 +    Pack other;
-+    TEST(other.open(path,m.src,live));
++    TEST(other.open(path,m.src,live) && other.ready() && !other.strict_startup());
++    weight->ne[2]-=1;
++    TEST(!other.open(path,m.src,live) && !other.ready());
++    weight->ne[2]+=1;
++    live[{6,0}]=nullptr;
++    TEST(!other.open(path,m.src,live) && !other.ready());
++    live[{6,0}]=weight;
 +    static_cast<u8 *>(weight->data)[0]^=1;
-+    TEST(!other.open(path,m.src,live));
++    TEST(other.open(path,m.src,live) && other.ready() && !other.strict_startup());
 +    static_cast<u8 *>(weight->data)[0]^=1;
++    std::vector<std::pair<u32,Part>> sampled(static_cast<size_t>(count));
++    std::vector<u8> seen_shard(size_t(count),0);
++    for (const auto & row:pack.rows()) {
++        for (const auto & p:row.part) {
++            if (!seen_shard[p.shard]) {
++                seen_shard[p.shard]=1;
++                sampled[p.shard]={row.layer,p};
++            }
++        }
++    }
++    for (int s=0; s<count; ++s) {
++        TEST(seen_shard[size_t(s)]);
++        const u32 layer=sampled[size_t(s)].first;
++        const Part & p=sampled[size_t(s)].second;
++        auto * sw=live_tensor(layer,p.role);
++        TEST(sw && sw->data);
++        Live sampled_live;
++        sampled_live[{layer,p.role}]=sw;
++        TEST(other.open(path,m.src,sampled_live) && other.ready() && !other.strict_startup());
++        auto * bytes=static_cast<u8 *>(sw->data);
++        bytes[0]^=1;
++        TEST(!other.open(path,m.src,sampled_live) && !other.ready());
++        ++negatives;
++        bytes[0]^=1;
++        bytes[p.stride-1]^=1;
++        TEST(!other.open(path,m.src,sampled_live) && !other.ready());
++        ++negatives;
++        bytes[p.stride-1]^=1;
++        bytes[2*p.stride]^=1;
++        TEST(other.open(path,m.src,sampled_live) && other.ready() && !other.strict_startup());
++        bytes[2*p.stride]^=1;
++    }
 +    weight->view_src=weight;
 +    TEST(bind_model(pack,m).size()==9);
 +    weight->view_src=nullptr;
@@ -111528,14 +111668,17 @@ index 0000000000000000000000000000000000000000..a0c76cabb8e5d470a50324f179c1a40d
 +    const auto bad=dir/"cpp-invalid.cpk4";
 +    TEST(!fs::exists(bad));
 +    auto reject=[&](const std::vector<u8> & bytes) {
-+        { std::ofstream out(bad,std::ios::binary); out.write(reinterpret_cast<const char *>(bytes.data()),bytes.size()); TEST(out.good()); }
-+        Pack candidate;
-+        TEST(!candidate.open(bad.string(),m.src) && !candidate.ready());
-+        ++negatives;
-+        TEST(fs::remove(bad));
++        {
++            TempFile tf(bad);
++            tf.write(bytes);
++            Pack candidate;
++            TEST(!candidate.open(bad.string(),m.src) && !candidate.ready());
++            ++negatives;
++        }
++        TEST(!fs::exists(bad));
 +    };
 +    const size_t blob=A+40*count+32*4+64*12;
-+    for (size_t i:std::vector<size_t>{0,8,12,24,32,56,80,112,144,A,blob,8191,8192,original.size()-1}) {
++    for (size_t i:std::vector<size_t>{0,8,12,24,32,56,80,112,144,A,blob,8191}) {
 +        auto mutant=original;
 +        mutant[i]^=1;
 +        reject(mutant);
@@ -111556,24 +111699,116 @@ index 0000000000000000000000000000000000000000..a0c76cabb8e5d470a50324f179c1a40d
 +    std::fill_n(bad_off.data()+blob,8,0xff);
 +    repair(bad_off);
 +    reject(bad_off);
++    {
++        auto wrong_size=m.src;
++        wrong_size[0].size-=1;
++        Pack candidate;
++        TEST(!candidate.open(path,wrong_size) && !candidate.ready());
++        ++negatives;
++    }
++    {
++        auto bad_src_size=original;
++        bad_src_size[A]^=1;
++        const auto source=sha(bad_src_size.data()+A,40*count);
++        std::copy(source.begin(),source.end(),bad_src_size.begin()+80);
++        repair(bad_src_size);
++        reject(bad_src_size);
++    }
++    {
++        auto extended=original;
++        extended.push_back(0);
++        reject(extended);
++        auto truncated=original;
++        truncated.pop_back();
++        reject(truncated);
++        auto tiny=original;
++        tiny.resize(120);
++        reject(tiny);
++    }
 +    auto fraud=original;
 +    fraud[8192]^=1;
-+    const auto h=sha(fraud.data()+8192,A);
-+    std::copy(h.begin(),h.end(),fraud.begin()+blob+32*12);
-+    repair(fraud);
-+    reject(fraud);
-+    auto wrong_base=original;
-+    wrong_base[A+8]^=1;
-+    const auto source=sha(wrong_base.data()+A,40*count);
-+    std::copy(source.begin(),source.end(),wrong_base.begin()+80);
-+    repair(wrong_base);
-+    reject(wrong_base);
-+    original.push_back(0);
-+    reject(original);
-+    original.resize(original.size()-2);
-+    reject(original);
-+    original.resize(120);
-+    reject(original);
++    {
++        const auto h=sha(fraud.data()+8192,A);
++        std::copy(h.begin(),h.end(),fraud.begin()+blob+32*12);
++        repair(fraud);
++    }
++    {
++        auto sampled_flip=original;
++        sampled_flip[8192]^=1;
++        reject(sampled_flip);
++        reject(fraud);
++    }
++    for (int s=0; s<count; ++s) {
++        const Part & p=sampled[size_t(s)].second;
++        const auto stale=dir/("cpp-stale-s"+std::to_string(s)+".gguf");
++        TEST(!fs::exists(stale));
++        {
++            TempFile tf(stale);
++            auto alt_src=m.src;
++            alt_src[size_t(s)].path=stale.string();
++            for (size_t d:std::array<size_t,2>{0,size_t(p.stride-1)}) {
++                auto alt_gguf=m.data[size_t(s)];
++                alt_gguf[p.base+d]^=1;
++                tf.write(alt_gguf);
++                Pack candidate;
++                TEST(!candidate.open(path,alt_src) && !candidate.ready());
++                ++negatives;
++            }
++        }
++        TEST(!fs::exists(stale));
++    }
++    const size_t pos1=size_t(pack.rows()[0].offset+pack.rows()[0].width);
++    for (size_t pos : std::array<size_t,2>{pos1, original.size()-1}) {
++        auto mutant=original;
++        mutant[pos]^=1;
++        {
++            TempFile tf(bad);
++            tf.write(mutant);
++            Pack candidate;
++            TEST(candidate.open(bad.string(),m.src) && candidate.ready() && !candidate.strict_startup());
++            bool found=false;
++            for (size_t i=0; i<candidate.rows().size() && !found; ++i) {
++                for (u32 e=0; e<candidate.rows()[i].experts && !found; ++e) {
++                    Job j;
++                    TEST(candidate.plan(i,e,10,4*M,j));
++                    if (pos>=j.offset && pos<j.offset+j.bytes) {
++                        Stage st(1);
++                        u8 * buf=st.slots[0].data;
++                        File(bad.string()).read(j.offset,buf,j.bytes);
++                        TEST(!candidate.accept(j,10,buf,j.bytes));
++                        found=true;
++                    }
++                }
++            }
++            TEST(found);
++            exercise(candidate,m,bad.string(),Mode::Corrupt);
++            ++negatives;
++        }
++        TEST(!fs::exists(bad));
++    }
++    {
++        ScopedEnv strict_env("CHONK_EXPERT_PACK_VERIFY_STARTUP", "1");
++        Pack strict_pack;
++        TEST(strict_pack.open(path,m.src,live) && strict_pack.ready() && strict_pack.strict_startup());
++        const size_t gate_stride=size_t(weight->nb[2]);
++        for (size_t off:std::array<size_t,2>{0,2*gate_stride}) {
++            static_cast<u8 *>(weight->data)[off]^=1;
++            TEST(!strict_pack.open(path,m.src,live) && !strict_pack.ready());
++            static_cast<u8 *>(weight->data)[off]^=1;
++        }
++        for (size_t pos : std::array<size_t,3>{8192, pos1, original.size()-1}) {
++            auto mutant=original;
++            mutant[pos]^=1;
++            reject(mutant);
++        }
++        reject(fraud);
++        auto wrong_base=original;
++        wrong_base[A+8]^=1;
++        const auto source=sha(wrong_base.data()+A,40*count);
++        std::copy(source.begin(),source.end(),wrong_base.begin()+80);
++        repair(wrong_base);
++        reject(wrong_base);
++    }
 +}
 +
 +int main(int argc,char ** argv) {
