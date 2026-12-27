@@ -214,11 +214,140 @@ def chunks(files, row, e):
         yield data
 
 
-def process(files, rows, records, pack, write):
+CPK4_FLAG_PERMUTED = 1
+_TRACE_HEADER = re.compile(r"# row (\d+) \S+ n_expert=(\d+) visit_weight=\d+")
+_TRACE_VISIT = re.compile(
+    r"tok=\d+ visit=\d+ row=(\d+) cycle=\d+ hits=\d+ misses=\d+ "
+    r"direct_bytes=\d+ ids=(\d+(?:,\d+)*)")
+
+
+def spectral_order(w, np):
+    def bisect(ids):
+        if len(ids) <= 2:
+            return ids
+        sub = w[np.ix_(ids, ids)]
+        degree = sub.sum(axis=1)
+        active = degree > 0
+        if not active.all():
+            return np.r_[bisect(ids[active]), np.sort(ids[~active])]
+        scale = 1.0 / np.sqrt(degree)
+        lap = np.eye(len(ids)) - sub * scale[:, None] * scale[None, :]
+        try:
+            _, vec = np.linalg.eigh((lap + lap.T) * 0.5)
+        except np.linalg.LinAlgError as exc:
+            raise ValueError("spectral decomposition failed") from exc
+        f = vec[:, 1] * scale
+        if f[np.argmax(abs(f))] < 0:
+            f = -f
+        order = ids[np.lexsort((ids, f))]
+        if len(ids) <= 16:
+            return order
+        mid = len(ids) // 2
+        left, right = bisect(order[:mid]), bisect(order[mid:])
+        pairs = ((a, b) for a in (left, left[::-1]) for b in (right, right[::-1]))
+        a, b = max(pairs, key=lambda ab: w[np.ix_(ab[0][-4:], ab[1][:4])].sum())
+        return np.r_[a, b]
+
+    active = w.any(axis=1)
+    order = bisect(np.flatnonzero(active)).tolist()
+    refine_order(order, w.tolist())
+    return tuple(order + np.flatnonzero(~active).tolist())
+
+
+def refine_order(order, w):
+    n = len(order)
+    for _ in range(8):
+        changed = False
+        for i in range(n - 1):
+            best, end = 0, i
+            for j in range(i + 1, min(n, i + 24)):
+                gain = 0
+                for lag, weight in enumerate((100, 45, 20, 8), 1):
+                    for k in range(max(0, i-lag), min(i, j-lag+1)):
+                        costs = w[order[k]]
+                        gain += weight * (costs[order[i+j-k-lag]] - costs[order[k+lag]])
+                    for k in range(max(i, j-lag+1), min(j+1, n-lag)):
+                        costs = w[order[k+lag]]
+                        gain += weight * (costs[order[i+j-k]] - costs[order[k]])
+                if gain > best:
+                    best, end = gain, j
+            if best > 0:
+                order[i:end+1] = reversed(order[i:end+1])
+                changed = True
+        if not changed:
+            break
+
+
+def trace_orders(path, rows):
+    try:
+        import numpy as np
+    except ImportError as exc:
+        raise ValueError("--coactivation-trace requires NumPy") from exc
+    sizes = {row.layer: row.experts for row in rows}
+    declared, weights = {}, {}
+    with open(path, encoding="utf-8-sig") as stream:
+        for line_no, raw in enumerate(stream, 1):
+            line = raw.strip()
+            if not line:
+                continue
+            why = f"invalid coactivation trace at line {line_no}"
+            if line.startswith("#"):
+                if line.startswith("# row "):
+                    m = _TRACE_HEADER.fullmatch(line)
+                    require(m, why)
+                    layer, count = map(int, m.groups())
+                    require(count > 0 and layer not in declared and
+                            sizes.get(layer, count) == count, why)
+                    declared[layer] = count
+                continue
+            m = _TRACE_VISIT.fullmatch(line)
+            require(m, why)
+            layer = int(m[1])
+            ids = list(map(int, m[2].split(",")))
+            require(layer in declared and max(ids) < declared[layer] and
+                    len(set(ids)) == len(ids), why)
+            if layer not in sizes:
+                continue
+            if layer not in weights:
+                n = sizes[layer]
+                require(sum(x.nbytes for x in weights.values()) + 8*n*n <= MAX_INDEX,
+                        "trace matrices exceed 256 MiB")
+                weights[layer] = np.zeros((n, n), dtype=np.int64)
+            weights[layer][np.ix_(ids, ids)] += 1
+    require(weights, "trace has no eligible visits")
+    orders = {}
+    for layer, w in weights.items():
+        np.fill_diagonal(w, 0)
+        order = spectral_order(w, np)
+        if order != tuple(range(len(w))):
+            orders[layer] = order
+    return orders
+
+
+def row_order(pack, row, offset, flags, orders):
+    if not flags:
+        return range(row.experts)
+    if orders is not None:
+        order = orders.get(row.layer, range(row.experts))
+    else:
+        pos = pack.tell()
+        pack.seek(offset)
+        order = [BLOB.unpack(take(pack, BLOB.size))[3] for _ in range(row.experts)]
+        pack.seek(pos)
+    require(sorted(order) == list(range(row.experts)), "invalid expert permutation")
+    return order
+
+
+def process(files, rows, records, pack, write, orders=None):
     counts, hashes = layout(files, rows)
     s, r, _, _, _, start, end = counts
     idx = bytearray(start)
-    HEAD.pack_into(idx, 0, b"CHONKPK4", 1, 0, A, C, *counts, digest(records), bytes(32))
+    flags = CPK4_FLAG_PERMUTED if orders else 0
+    if not write and orders is None:
+        pack.seek(12)
+        flags, = unpack(pack, "I")
+        require(flags & ~CPK4_FLAG_PERMUTED == 0, "unknown pack flags")
+    HEAD.pack_into(idx, 0, b"CHONKPK4", 1, flags, A, C, *counts, digest(records), bytes(32))
     idx[A:A+len(records)] = records
     ro = A + 40*s
     co, bo = ro + 32*r, ro + 32*r + 64*3*r
@@ -226,12 +355,15 @@ def process(files, rows, records, pack, write):
         require(size(pack) == end, "wrong companion length")
     pack.seek(start)
     b = k = 0
+    permuted = False
     for ri, row in enumerate(rows):
         ROW.pack_into(idx, ro+32*ri, 3*ri, 3, row.experts, b, row.width)
         for j, (p, rel) in enumerate(row.parts):
             PART.pack_into(idx, co+64*(ri*3+j), p.shard, p.ordinal, p.kind, 0,
                            p.x, p.y, p.experts, p.base, p.stride, rel)
-        for e in range(row.experts):
+        order = row_order(pack, row, bo+32*b, flags, orders)
+        for slot, e in enumerate(order):
+            permuted |= slot != e
             BLOB.pack_into(idx, bo+32*b, pack.tell(), k, (row.width+C-1)//C, e, ri)
             for data in chunks(files, row, e):
                 if write:
@@ -242,6 +374,7 @@ def process(files, rows, records, pack, write):
                 k += 1
             b += 1
     require(pack.tell() == end and (b, k) == counts[3:5], "internal accounting")
+    require(permuted == bool(flags), "noncanonical permutation flag")
     idx[112:144] = digest(idx)
     pack.seek(0)
     if write:
@@ -255,17 +388,20 @@ def process(files, rows, records, pack, write):
     return idx[112:144].hex()
 
 
-def run(mode, paths, output):
+def run(mode, paths, output, coactivation_trace=None):
     require(mode in ("plan", "build", "verify"), "invalid operation")
     with ExitStack() as stack:
         files = [stack.enter_context(open(p, "rb")) for p in paths]
         records = sources(files) if mode != "plan" else None
         rows = scan(files)
         counts, _ = layout(files, rows)
+        orders = trace_orders(coactivation_trace, rows) if coactivation_trace is not None else None
         result = dict(zip(("shards","rows","parts","experts","chunks","data_offset","file_bytes"), counts))
         result["max_blob"] = max(r.width for r in rows)
         result["useful_bytes"] = sum(r.experts*sum(p.stride for p,_ in r.parts) for r in rows)
         if mode == "plan":
+            if orders is not None:
+                result["permuted_layers"] = sorted(orders)
             return result
         dest = Path(output)
         require(dest.suffix == ".cpk4", "expected .cpk4")
@@ -276,7 +412,7 @@ def run(mode, paths, output):
                 require(os.path.samestat(os.stat(path), os.fstat(f.fileno())), "replaced GGUF")
         if mode == "verify":
             with dest.open("rb") as f:
-                result["index_id"] = process(files, rows, records, f, False)
+                result["index_id"] = process(files, rows, records, f, False, orders)
             recheck()
             return result
         require(not os.path.lexists(dest), "destination exists")
@@ -284,9 +420,9 @@ def run(mode, paths, output):
         fd, tmp = tempfile.mkstemp(prefix=".cpk4-", suffix=".partial", dir=dest.parent)
         try:
             with os.fdopen(fd, "w+b") as f:
-                key = process(files, rows, records, f, True)
+                key = process(files, rows, records, f, True, orders)
             with open(tmp, "rb") as f:
-                require(key == process(files, rows, records, f, False), "verification failed")
+                require(key == process(files, rows, records, f, False, orders), "verification failed")
             recheck()
             os.link(tmp, dest)
             result["index_id"] = key
@@ -300,8 +436,11 @@ if __name__ == "__main__":
     ap.add_argument("mode", choices=("plan", "build", "verify"))
     ap.add_argument("-m", "--model", nargs="+", required=True)
     ap.add_argument("-o", "--output")
+    ap.add_argument("--coactivation-trace", type=Path, metavar="FILE",
+                    help="use CHONK_ROUTE_TRACE physical-layer visits for slot order")
     args = ap.parse_args()
     try:
-        print(json.dumps(run(args.mode, args.model, args.output or args.model[0] + ".cpk4"), sort_keys=True))
+        print(json.dumps(run(args.mode, args.model, args.output or args.model[0] + ".cpk4",
+                             args.coactivation_trace), sort_keys=True))
     except (ValueError, OSError, OverflowError, struct.error) as exc:
         sys.exit(f"cpk4: {exc}")
