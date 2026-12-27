@@ -1051,8 +1051,8 @@
       "slot": "19",
       "milestone": "v2.6",
       "max_upstream_files": 10,
-      "max_upstream_add": 392,
-      "max_upstream_del": 32,
+      "max_upstream_add": 397,
+      "max_upstream_del": 36,
       "added_upstream_paths": [
         "ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp",
         "ggml/src/ggml-vulkan/ggml-vulkan-common.h",
@@ -1112,8 +1112,8 @@
           "del": 0
         },
         "tools/server/server-context.cpp": {
-          "add": 46,
-          "del": 1
+          "add": 51,
+          "del": 5
         }
       },
       "added_engine_files": [
@@ -1140,6 +1140,7 @@
       ],
       "flags": [
         "CHONK_ADAPTIVE_SPEC",
+        "CHONK_EXPERT_PACK_VERIFY_READS",
         "CHONK_PROMPT_CACHE_DIR",
         "GGML_VK_IQ_GROUPED",
         "GGML_VK_XE2_CM1_I8"

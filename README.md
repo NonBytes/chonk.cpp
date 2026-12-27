@@ -78,7 +78,7 @@ chonk connect openclaw
 
 ### Source builds
 
-Apply [patches/chonk-v2.4.patch](patches/chonk-v2.4.patch) to `llama.cpp` base `5090ef2882aa8c665218b633b840ef48afd186c0` for engine `d5d8624d6769f3e52f4939850d9fddd215af7163`.
+Apply [patches/chonk-v2.4.patch](patches/chonk-v2.4.patch) to `llama.cpp` base `5090ef2882aa8c665218b633b840ef48afd186c0` for engine `237274909b1f85b44383c4a12856b909b932a225`.
 
 [Linux build guide](docs/LINUX.md) | [Build scripts](scripts/README.md)
 

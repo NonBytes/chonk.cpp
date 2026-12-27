@@ -145,18 +145,22 @@ def test_slot_05_preserves_every_upstream_edit():
             parent = "1fdc8788bab959a4c050fa4dbb91ad28ac16f772"
             prior17 = delta.parse_patch(delta.git("show", f"{parent}:patches/chonk-v2.4.patch", cwd=ROOT))
             paths = M["upstream_allowlist"] + slot16["added_upstream_paths"]
-            slot19 = M["slots"][14]
+            slot18, slot19 = M["slots"][13], M["slots"][14]
             if slot19["added_engine_files"][0] in files:
-                prior19 = delta.git("show", "a49daf4c7b2e59ceb235b00dc2f507ce010aa4a5:patches/chonk-v2.4.patch", cwd=ROOT)
-                prior19 = delta.parse_patch(prior19)
-                stats = delta.patch_stats(prior19, files, paths + slot19["added_upstream_paths"],
+                prior18 = delta.parse_patch(
+                    delta.git("show", "68e246480298150e2a309991ad6439f365b6c19c:patches/chonk-v2.4.patch", cwd=ROOT)
+                )
+                stats = delta.patch_stats(prior18, files, paths + slot19["added_upstream_paths"],
                                           base_repo=base_repo, base_commit=M["base_commit"])
-                delta.check_budget(stats, slot19)
-                files = prior19
-            slot18 = M["slots"][13]
-            if slot18["added_engine_files"][0] in files:
-                prior18 = delta.git("show", "e9d6268bb005c4979304a5c0f3d468739b94b059:patches/chonk-v2.4.patch", cwd=ROOT)
-                prior18 = delta.parse_patch(prior18)
+                slot18_paths = set(slot18["allowed_upstream_paths"])
+                assert slot18_paths.isdisjoint(slot19["allowed_upstream_paths"])
+                delta.check_budget({p: v for p, v in stats.items() if p in slot18_paths}, slot18)
+                delta.check_budget({p: v for p, v in stats.items() if p not in slot18_paths}, slot19)
+                files = prior18
+            elif slot18["added_engine_files"][0] in files:
+                prior18 = delta.parse_patch(
+                    delta.git("show", "68e246480298150e2a309991ad6439f365b6c19c:patches/chonk-v2.4.patch", cwd=ROOT)
+                )
                 stats = delta.patch_stats(prior18, files, paths, base_repo=base_repo, base_commit=M["base_commit"])
                 delta.check_budget(stats, slot18)
                 files = prior18
@@ -653,9 +657,12 @@ def test_slot_19_manifest():
     assert slot["new_ctests"] == ["test-chonk-chpk", "test-chonk-adaptive-spec"] + [
         f"test-chonk-adaptive-spec-{spec}-union-{union}" for spec in (0, 1, 10) for union in (0, 1)
     ]
-    assert slot["flags"] == ["CHONK_ADAPTIVE_SPEC", "CHONK_PROMPT_CACHE_DIR", "GGML_VK_IQ_GROUPED", "GGML_VK_XE2_CM1_I8"]
+    assert slot["flags"] == [
+        "CHONK_ADAPTIVE_SPEC", "CHONK_EXPERT_PACK_VERIFY_READS", "CHONK_PROMPT_CACHE_DIR",
+        "GGML_VK_IQ_GROUPED", "GGML_VK_XE2_CM1_I8",
+    ]
     assert slot["required_receipts"] == []
-    assert (slot["max_upstream_files"], slot["max_upstream_add"], slot["max_upstream_del"]) == (10, 392, 32)
+    assert (slot["max_upstream_files"], slot["max_upstream_add"], slot["max_upstream_del"]) == (10, 397, 36)
     budgets = {
         "common/speculative.cpp": {"add": 94, "del": 3},
         "common/speculative.h": {"add": 2, "del": 0},
@@ -666,7 +673,7 @@ def test_slot_19_manifest():
         shaders + "mul_mmq_cm1.comp": {"add": 31, "del": 3},
         shaders + "mul_mmq_cm1_funcs.glsl": {"add": 7, "del": 4},
         shaders + "vulkan-shaders-gen.cpp": {"add": 5, "del": 0},
-        "tools/server/server-context.cpp": {"add": 46, "del": 1},
+        "tools/server/server-context.cpp": {"add": 51, "del": 5},
     }
     assert slot["added_upstream_paths"] == [path for path in budgets if path.startswith(vk)]
     assert slot["allowed_upstream_paths"] == list(budgets)
@@ -675,8 +682,8 @@ def test_slot_19_manifest():
 
 @pytest.mark.parametrize("added,deleted,error", [
     (94, 3, None),
-    (95, 3, "10 files +393/-32"),
-    (94, 4, "10 files +392/-33"),
+    (95, 3, "10 files +398/-36"),
+    (94, 4, "10 files +397/-37"),
 ])
 def test_slot_19_export_limits(tmp_path, added, deleted, error):
     changes = {p: (b["add"], b["del"]) for p, b in M["slots"][14]["upstream_file_budgets"].items()}
@@ -757,7 +764,7 @@ def test_slot_13_zero_is_a_nonempty_path():
     (9, "CHONK_MMVQ_STRIP"), (9, "CHONK_CSA_INDIRECT"),
     (10, "CHONK_NVME_READ_FIXED"), (11, "CHONK_FAST_STARTUP"), (12, "CHONK_SPEC_UNION_ORACLE"),
     (13, "CHONK_IQ_LOP3_GEMV"), (13, "CHONK_VRAM_RPB_ADMIT"),
-    (14, "CHONK_ADAPTIVE_SPEC"), (14, "CHONK_PROMPT_CACHE_DIR"),
+    (14, "CHONK_ADAPTIVE_SPEC"), (14, "CHONK_EXPERT_PACK_VERIFY_READS"), (14, "CHONK_PROMPT_CACHE_DIR"),
 ])
 @pytest.mark.parametrize("source", ["registry", "engine", "launcher"])
 def test_slot_default_on(tmp_path, index, flag, source):
