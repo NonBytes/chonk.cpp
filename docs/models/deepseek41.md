@@ -2,7 +2,7 @@
 
 [Model catalog](README.md)
 
-Use the local `deepseek41` preset with a compatible GGUF. The v2.4.2 launcher has no `deepseek41` download alias. Replace `MODEL.gguf` with the path to your first shard.
+Use the local `deepseek41` preset with a compatible GGUF. The v2.5.0 launcher has no `deepseek41` download alias. Replace `MODEL.gguf` with the path to your first shard.
 
 ```bash
 chonk serve MODEL.gguf --preset auto

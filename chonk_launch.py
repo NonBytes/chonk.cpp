@@ -5209,9 +5209,14 @@ def _guard_run(args, plan, memory, *, final):
             cmd[cmd.index("--moe-cache-host-mib") + 1] = "0"
     elif p.spill and p.direct and not args.pin_experts and plan.profile.use_cmoe:
         env.update(LLAMA_MOE_CACHE_DIRECT_IO="1", CHONK_NVME_DIRECT_DECODE="1")
-        defaults = ["CHONK_HOST_RESERVATIONS", "CHONK_TIER_ENGINE", "CHONK_PREFILL_TIER"]
-        if os.getenv("CHONK_HOST_RESERVATIONS", "").strip() != "0":
-            defaults.append("CHONK_HOST_PAGEABLE_EXPAND")
+        fast_startup = os.getenv("CHONK_FAST_STARTUP", "").strip() == "1"
+        res_disabled = ("CHONK_HOST_RESERVATIONS" in os.environ and
+                        os.environ["CHONK_HOST_RESERVATIONS"].strip().lower() != "1")
+        defaults = ["CHONK_HOST_RESERVATIONS", "CHONK_TIER_ENGINE"]
+        if not fast_startup:
+            defaults.append("CHONK_PREFILL_TIER")
+            if not res_disabled:
+                defaults.append("CHONK_HOST_PAGEABLE_EXPAND")
         if h.system == "linux" and os.getenv("CHONK_NVME_IORING", "").strip() == "1":
             defaults.append("CHONK_NVME_READ_FIXED")
         for key in defaults:

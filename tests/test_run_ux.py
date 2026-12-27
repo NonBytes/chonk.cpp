@@ -440,8 +440,16 @@ def test_pinned_skips_spill_defaults(monkeypatch, capsys, host, flags):
     assert "--moe-cache-host-mib" not in data["cmd"]
 
 
-def test_spill_reservations_disabled(monkeypatch, capsys):
-    monkeypatch.setenv("CHONK_HOST_RESERVATIONS", "0")
+def test_spill_fast_startup(monkeypatch, capsys):
+    monkeypatch.setenv("CHONK_FAST_STARTUP", "1")
+    env = spill_plan(monkeypatch, capsys, replace(LINUX, available=48))["env"]
+    assert env["CHONK_HOST_RESERVATIONS"] == env["CHONK_TIER_ENGINE"] == "1"
+    assert "CHONK_PREFILL_TIER" not in env and "CHONK_HOST_PAGEABLE_EXPAND" not in env
+
+
+@pytest.mark.parametrize("value", ["0", "off", "", " False "])
+def test_spill_reservations_disabled(monkeypatch, capsys, value):
+    monkeypatch.setenv("CHONK_HOST_RESERVATIONS", value)
     env = spill_plan(monkeypatch, capsys, replace(LINUX, available=48))["env"]
     assert "CHONK_HOST_RESERVATIONS" not in env and "CHONK_HOST_PAGEABLE_EXPAND" not in env
     assert env["CHONK_TIER_ENGINE"] == env["CHONK_PREFILL_TIER"] == "1"

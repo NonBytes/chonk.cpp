@@ -2,7 +2,7 @@
 
 [Model catalog](README.md) | [Measured configurations](../benchmarks/glm54.md)
 
-The v2.4.2 alias `chonk run glm54` uses [GLM-5.4](https://huggingface.co/V3sr/GLM-5.4-chonk-GGUF) in `IQ2_XS`. Use `chonk run glm54:IQ2_XS` to keep that quant on source CUDA. The `glm-loop` cache favors experts the loop visits most often.
+The v2.5.0 alias `chonk run glm54` uses [GLM-5.4](https://huggingface.co/V3sr/GLM-5.4-chonk-GGUF) in `IQ2_XS`. Use `chonk run glm54:IQ2_XS` to pin that quant explicitly. The `glm-loop` cache favors experts the loop visits most often.
 
 Sum the model shards in the listing before downloading. Their sizes and checksums come from the Hub. The RTX 3090 NVMe result used `IQ1_M`, so it cannot establish a RAM or VRAM minimum for `IQ2_XS`.
 

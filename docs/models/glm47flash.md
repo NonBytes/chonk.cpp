@@ -2,7 +2,7 @@
 
 [Model catalog](README.md)
 
-Run `chonk run glm47flash` with v2.4.2 for the single `Q8_0-BF16p` file (31.54 GiB). The pack keeps MLA in BF16 and works in stock `llama.cpp` too.
+Run `chonk run glm47flash` with v2.5.0 for the single `Q8_0-BF16p` file (31.54 GiB). The pack keeps MLA in BF16 and works in stock `llama.cpp` too.
 
 The text alias has no automatic draft or projector. Check free host RAM and the VRAM estimate with `--dry-run` before loading. If context does not fit, reduce `-c` and use one slot. No measured memory minimum is available for this pack.
 

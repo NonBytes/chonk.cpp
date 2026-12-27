@@ -2,7 +2,7 @@
 
 [Model catalog](README.md)
 
-Run `chonk run cascade3` on v2.4.2 for `Q5_1-F16p` (24.65 GiB). Download one file. The `Q8_0` alternative takes 33.19 GiB and has the lowest measured Mean KLD of the three against BF16.
+Run `chonk run cascade3` on v2.5.0 for `Q5_1-F16p` (24.65 GiB). Download one file. The `Q8_0` alternative takes 33.19 GiB and has the lowest measured Mean KLD of the three against BF16.
 
 The alias starts in text mode without a draft or projector. No RAM or VRAM minimum was measured here. Check the plan with `--dry-run` and reduce context or switch to the smaller pack if memory runs short.
 

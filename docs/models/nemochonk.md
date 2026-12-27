@@ -2,7 +2,7 @@
 
 [Model catalog](README.md) | [Measured configurations](../benchmarks/nemochonk.md)
 
-**v2.4.2** | 51.51 GiB for the model and draft together. The v2.0 Q8_0 tests covered 12-32 GB GPUs. The v2.4.1 speed chart used a different pack, GSQ-RCO `IQ3_XXS`.
+**v2.5.0** | 51.51 GiB for the model and draft together. The v2.0 Q8_0 tests covered 12-32 GB GPUs. The v2.4.1 speed chart used a different pack, GSQ-RCO `IQ3_XXS`.
 
 `chonk run nemochonk` pairs the 95B `Q8_0-MXFP4` model with the MTP draft. Budget about 64 GB of RAM for a full load of Q8_0 or Q6_K and 48 GB for Compact H128-IQ3_S.
 

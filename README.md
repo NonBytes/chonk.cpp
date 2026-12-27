@@ -1,4 +1,4 @@
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/visuals_v2/chonk_v24_hero_dark.png"><img src="docs/visuals_v2/chonk_v24_hero_light.png" alt="chonk.cpp v2.4.1 measurements: sparse MoE inference on one NVIDIA GPU with standard GGUFs. Cold decode with unpruned routing on V3sr Hy4.1-flash IQ2_M-Q6p: 101.1 tok/s on one RTX 5090 (5.77x vs untuned CPU offload), 94.3 tok/s on one RTX 6000 Ada (5.21x), 41.8 tok/s on one RTX 3090 (2.71x)."></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/visuals_v2/chonk_v24_hero_dark.png"><img src="docs/visuals_v2/chonk_v24_hero_light.png" alt="chonk.cpp v2.4.1 measurements: sparse MoE inference on one NVIDIA GPU with standard GGUFs. Cold decode with unpruned routing on V3sr Hy4.1-flash IQ2_M-Q6p: 101.1 tok/s on one RTX 5090, 94.3 tok/s on one RTX 6000 Ada, 41.8 tok/s on one RTX 3090."></picture>
 
 <a name="chonkcpp"></a>Run 95B to 560B MoE models on one GPU with RAM or NVMe offload.
 
@@ -6,13 +6,15 @@
 
 ## GPUs & Speed
 
-| Model | Host RAM | RTX 3090 | RTX 5090 |
-| :-- | :-- | --: | --: |
-| [NemoChonk 95B](docs/benchmarks/nemochonk.md)<br>IQ3_XXS | 33.8 GiB | **85.89** | **195.14** |
-| [Hy4.1-flash 220B](docs/benchmarks/hy41flash.md)<br>IQ2_M-Q6p | 48.4 / 48.3 GiB | **41.81** | **101.13** |
-| [Ling-3.3-flash 560B](docs/benchmarks/ling33.md)<br>IQ2_XS-Q6p | 150.2 / 148.3 GiB | **13.33** | **18.15** |
+| Model | Draft / Build | RAM used | RTX 3090 | RTX 5090 |
+| :-- | :-- | :-- | --: | --: |
+| [NemoChonk 95B](docs/benchmarks/nemochonk.md)<br>IQ3_XXS | MTP-2, v2.4.1 | 33.8 GiB | **85.89** | **195.14** |
+| [Hy4.1-flash 220B](docs/benchmarks/hy41flash.md)<br>IQ2_M-Q6p | DFly2.1, v2.4.1 | 48.4 / 48.3 GiB | **41.81** | **101.13** |
+| [Ling-3.3-flash 560B](docs/benchmarks/ling33.md)<br>IQ2_XS-Q6p | Off, v2.5.0 pre-release | 150.2 / 148.3 GiB | **13.33** | **18.15** |
 
-Cold decode (tok/s) on one GPU. [Full benchmarks & methodology](docs/benchmarks/README.md).
+**Ling-3.3-flash 560B on NVMe** (~55 GiB RAM, zero flags, v2.5.0) reached **7.53 cold / 7.98 warm tok/s** on RTX 5090 + Samsung 990 PRO. [Full benchmarks & methodology](docs/benchmarks/README.md).
+
+Cold decode in tok/s. RAM pairs follow GPU order. Ling reports process RSS on the 3090 and pinned experts on the 5090.
 
 ## Quickstart
 
@@ -21,15 +23,15 @@ Cold decode (tok/s) on one GPU. [Full benchmarks & methodology](docs/benchmarks/
 **Windows (PowerShell)**
 
 ```powershell
-Invoke-WebRequest https://raw.githubusercontent.com/V3sr/chonk.cpp/v2.4.2/scripts/install.ps1 -UseBasicParsing -OutFile install.ps1 -ErrorAction Stop
-powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1 -Version v2.4.2
+Invoke-WebRequest https://raw.githubusercontent.com/V3sr/chonk.cpp/v2.5.0/scripts/install.ps1 -UseBasicParsing -OutFile install.ps1 -ErrorAction Stop
+powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1 -Version v2.5.0
 ```
 
 **Linux (Bash)**
 
 ```bash
-curl -fLO https://raw.githubusercontent.com/V3sr/chonk.cpp/v2.4.2/scripts/install.sh &&
-bash install.sh --version v2.4.2
+curl -fLO https://raw.githubusercontent.com/V3sr/chonk.cpp/v2.5.0/scripts/install.sh &&
+bash install.sh --version v2.5.0
 ```
 
 ```bash
@@ -51,7 +53,7 @@ chonk -m model.gguf --preset auto
 
 | Model | Command | Weights |
 | :-- | :-- | :-- |
-| [Ling-3.3-flash 560B][ling] | `chonk run ling33` ([source](#source-builds)) | [IQ2_XS-Q6p][ling-gguf] + [optional DSpark][ling-dspark] |
+| [Ling-3.3-flash 560B][ling] | `chonk run ling33` | [IQ2_XS-Q6p][ling-gguf] + [optional DSpark][ling-dspark] |
 | [NemoChonk 95B][nemo] | `chonk run nemochonk` | [Q8_0-MXFP4][nemo-gguf] |
 | [Hy4.1-flash 220B][hy] | `chonk run hy41flash` | [IQ2_M-Q6p][hy-gguf] |
 | [NemoChonk Flash 422B][flash] | `chonk run nemo422b` | [IQ2_M][flash-gguf] |
@@ -74,7 +76,7 @@ chonk connect openclaw
 - [Model guides](docs/models/README.md) | [Architecture](docs/architecture/README.md) | [Examples](examples/README.md) | [Troubleshooting](docs/troubleshooting.md)
 - <a name="faq-architecture--receipts"></a>[Benchmarks](docs/BENCHMARKS.md) | <a name="multi-user-serving--live-race"></a>[Serving](docs/benchmarks/serving.md) | <a name="quality--fidelity"></a>[Quality](docs/benchmarks/quality.md) | [Receipts](docs/receipts/)
 - <a name="hy41-flash-220b"></a>[Hy4.1](docs/benchmarks/hy41flash.md#hy41-flash-220b) | <a name="nemochonk-95b-and-glm-54-754b"></a>[NemoChonk & GLM](docs/benchmarks/nemochonk.md#nemochonk-95b-and-glm-54-754b) | <a name="nemochonk-95b-q8_0-mxfp4-v20"></a>[Q8_0](docs/benchmarks/nemochonk.md#nemochonk-95b-q8_0-mxfp4-v20) | <a name="nemochonk-pp32k-prefill"></a>[PP32K](docs/benchmarks/nemochonk.md#nemochonk-pp32k-prefill) | <a name="qwen4-35b-a3b-v20"></a>[Qwen4](docs/benchmarks/qwen4.md#qwen4-35b-a3b-v20)
-- <a name="release-history"></a>[Release notes](docs/releases.md) | <a name="whats-new-in-v242"></a>[v2.4.2](docs/releases.md#whats-new-in-v242) | <a name="v241"></a>[v2.4.1](docs/releases.md#v241) | <a name="v240"></a>[v2.4.0](docs/releases.md#v240) | <a name="v23"></a>[v2.3](docs/releases.md#v23) | <a name="v22"></a>[v2.2](docs/releases.md#v22) | <a name="v21"></a>[v2.1](docs/releases.md#v21)
+- <a name="release-history"></a>[Release notes](docs/releases.md) | <a name="whats-new-in-v250"></a>[v2.5.0](docs/releases.md#whats-new-in-v250) | <a name="whats-new-in-v242"></a>[v2.4.2](docs/releases.md#whats-new-in-v242) | <a name="v241"></a>[v2.4.1](docs/releases.md#v241) | <a name="v240"></a>[v2.4.0](docs/releases.md#v240) | <a name="v23"></a>[v2.3](docs/releases.md#v23) | <a name="v22"></a>[v2.2](docs/releases.md#v22) | <a name="v21"></a>[v2.1](docs/releases.md#v21)
 
 ### Source builds
 

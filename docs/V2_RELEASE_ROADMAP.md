@@ -1,30 +1,30 @@
 # chonk.cpp prebuilt releases
 
-Use the [quickstart](../README.md#quickstart) to install the published v2.4.2 binaries. You need 64-bit Python 3.10+, an x86-64 CPU with AVX2, FMA, F16C and BMI2, and a compatible GPU driver. Vulkan also needs a loader.
+Use the [quickstart](../README.md#quickstart) to install the v2.5.0 binaries. You need 64-bit Python 3.10+, an x86-64 CPU with AVX2, FMA, F16C and BMI2, and a compatible GPU driver. Vulkan also needs a loader.
 
 ## Installation and upgrades
 
 1. Download the Bash or PowerShell installer from the release tag.
 2. Run the installer with the same version pinned. It selects CUDA or Vulkan, downloads the matching archive and checks its SHA-256 against `SHA256SUMS.txt` before extraction. A missing, ambiguous or mismatched checksum stops installation.
 
-The installers in this checkout preserve unmanaged files. They back up managed files during replacement and attempt to restore them if an upgrade fails. Keep model downloads outside the install directory.
+The installers preserve unmanaged files. They back up managed files during replacement and attempt to restore them if an upgrade fails. Keep model downloads outside the install directory.
 
 After installing the `chonk` command, the installers print the next steps. Run `chonk doctor` to check your setup and `chonk run nemochonk` to download the model and start the server.
 
 ## Manual verification
 
-For a manual install, download the archive for your OS and backend from the [v2.4.2 release](https://github.com/V3sr/chonk.cpp/releases/tag/v2.4.2). Verify it in the download directory before extracting it.
+For a manual install, download the archive for your OS and backend from the [v2.5.0 release](https://github.com/V3sr/chonk.cpp/releases/tag/v2.5.0). Verify it in the download directory before extracting it.
 
 ```bash
-curl -fLO https://github.com/V3sr/chonk.cpp/releases/download/v2.4.2/SHA256SUMS.txt &&
+curl -fLO https://github.com/V3sr/chonk.cpp/releases/download/v2.5.0/SHA256SUMS.txt &&
 sha256sum --check --ignore-missing SHA256SUMS.txt
 ```
 
 On Windows, set `$archive` to the exact filename you downloaded.
 
 ```powershell
-$archive = 'chonk-v2.4.2-windows-x64-cuda.zip'
-Invoke-WebRequest https://github.com/V3sr/chonk.cpp/releases/download/v2.4.2/SHA256SUMS.txt -UseBasicParsing -OutFile SHA256SUMS.txt -ErrorAction Stop
+$archive = 'chonk-v2.5.0-windows-x64-cuda.zip'
+Invoke-WebRequest https://github.com/V3sr/chonk.cpp/releases/download/v2.5.0/SHA256SUMS.txt -UseBasicParsing -OutFile SHA256SUMS.txt -ErrorAction Stop
 $pattern = '^([0-9a-fA-F]{64})\s+\*?' + [regex]::Escape($archive) + '$'
 $expected = @(foreach ($line in (Get-Content -LiteralPath SHA256SUMS.txt -ErrorAction Stop)) {
     if ($line -cmatch $pattern) { $Matches[1] }
@@ -56,6 +56,6 @@ CUDA release builds target `75;80;86;89;120a-real` and enable `CHONK_SM120A_MXFP
 
 ## Engine provenance
 
-The published v2.4.2 archives use `llama.cpp` base `80ca635` and engine `5385768`. Check `BUNDLE_INFO.txt` for the engine commit and patch SHA-256 of a specific archive.
+Check `BUNDLE_INFO.txt` for the engine commit and patch SHA-256 of a specific archive.
 
-Source builds from `main` apply [`patches/chonk-v2.4.patch`](../patches/chonk-v2.4.patch) to `llama.cpp` base `5090ef2882aa8c665218b633b840ef48afd186c0`. The patch comes from engine commit `237274909b1f85b44383c4a12856b909b932a225` and includes the [sparse attention backport](https://github.com/ggml-org/llama.cpp/pull/35176).
+The v2.5.0 builds apply [`patches/chonk-v2.4.patch`](../patches/chonk-v2.4.patch) to `llama.cpp` base `5090ef2882aa8c665218b633b840ef48afd186c0`. The patch comes from engine commit `237274909b1f85b44383c4a12856b909b932a225` and includes the [sparse attention backport](https://github.com/ggml-org/llama.cpp/pull/35176).

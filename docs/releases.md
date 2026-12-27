@@ -1,6 +1,15 @@
 # Release history
 
-[Install v2.4.2](../README.md#quickstart) | [Verify an archive](V2_RELEASE_ROADMAP.md#manual-verification) | [Performance by build](benchmarks/README.md)
+[Install v2.5.0](../README.md#quickstart) | [Verify an archive](V2_RELEASE_ROADMAP.md#manual-verification) | [Performance by build](benchmarks/README.md)
+
+## What's New in v2.5.0
+
+This release uses `llama.cpp` base `5090ef28` and engine `23727490`. See the [full build pins](V2_RELEASE_ROADMAP.md#engine-provenance).
+
+- `chonk run ling33` selects a [Ling-3.3-flash](models/ling33.md) text pack for your hardware. Drafting is off by default. Add `--force-draft` for the verified DSpark revision `6c9c4f97`.
+- `chonk run` plans memory and downloads missing files. [`chonk connect`](CLIENTS.md) prints client settings. `chonk doctor --share` generates a redacted hardware report locally without uploading it.
+- On [NVMe spill](LINUX.md#glm-54-deepseek-v41-flash-and-large-moe-models), `chonk run` enables HostTier reservations, tier management, prefill and pageable expansion automatically. With enough free RAM, pageable memory can fill the gap between the pinned allocation and a 48-50 GiB HostTier budget.
+- Experimental options including `CHONK_NVME_IORING`, `CHONK_NVME_SHADOW_PREFETCH` and `CHONK_DUALBANK_ENABLE` remain off by default.
 
 ## What's New in v2.4.2
 

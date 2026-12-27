@@ -1,6 +1,6 @@
 # Engine selection
 
-The [v2.4.2 installers](../../README.md#quickstart) predate `--engine`. Use a [source checkout](../../README.md#source-builds) to select an engine. The backend chooses the GPU API. The engine chooses the server executable.
+The [v2.5.0 installers](../../README.md#quickstart) include `--engine`. The backend chooses the GPU API. The engine chooses the server executable.
 
 `--engine auto|cuda-native|llama` selects the inference engine. The default, `auto`, routes all MoEs and all Vulkan runs to `llama` until the native CUDA engine passes qualification. Forcing `cuda-native` on an unsupported configuration stops the launch.
 

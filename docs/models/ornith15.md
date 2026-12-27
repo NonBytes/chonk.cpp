@@ -2,7 +2,7 @@
 
 [Model catalog](README.md)
 
-Run `chonk run ornith15` on v2.4.2 for `Q4_K_M-Q8p` (22.00 GiB). Pick one of the four files. The smallest also works with stock `llama.cpp`.
+Run `chonk run ornith15` on v2.5.0 for `Q4_K_M-Q8p` (22.00 GiB). Pick one of the four files. The smallest also works with stock `llama.cpp`.
 
 The text alias includes no draft or projector. There is no measured RAM or VRAM minimum here. Use `--dry-run` to check the plan. If the larger packs exceed free memory, try the default quant or a shorter context.
 

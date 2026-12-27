@@ -13,10 +13,24 @@ From a Linux source checkout, replace `chonk` with `python3 chonk_launch.py --bi
 
 | API | Base URL | Clients on this page |
 |---|---|---|
-| OpenAI | `http://127.0.0.1:8080/v1` | Cline, Roo Code, OpenCode, Continue, Open WebUI |
-| Anthropic | `http://127.0.0.1:8080` | Claude Code |
+| OpenAI | `http://127.0.0.1:8080/v1` | Cursor, Cline, Roo Code, OpenCode, Continue, Open WebUI |
+| Anthropic | `http://127.0.0.1:8080` | Claude Code, OpenClaw |
 
-The examples use `chonk` as a placeholder key. If you set `LLAMA_API_KEY` on the server, use that key in the client.
+## Print settings with chonk connect
+
+In a second terminal, choose the command for your client. It prints settings for the local server without editing any files.
+
+```bash
+chonk connect claude-code
+chonk connect cursor
+chonk connect openclaw
+```
+
+- For **Claude Code**, run the printed shell commands. Pass the server's `-c` and `-np` values to include the per-slot context limit.
+- In **Cursor**, enter the printed OpenAI base URL, key and model name under Settings > Models. Use direct local mode so requests can reach loopback.
+- For **OpenClaw**, merge the printed JSON into your config to set the Anthropic Messages provider and default model.
+
+Use `--port` and `--model` if the server uses a different port or model ID. Replace the placeholder key (`chonk-local` for `chonk connect`, `chonk` in the examples below) with your server's `LLAMA_API_KEY` if configured.
 
 ## Set the context per slot
 
@@ -24,7 +38,7 @@ Use the context printed by `chonk run` or `chonk serve`. Each client gets the to
 
 CUDA's `--preset long-ctx` increases the context budget for long system prompts and tool definitions. Vulkan uses static layer placement, so all presets start at 8,192 total tokens, including `long-ctx`. The launcher allows at least 512 tokens per slot, subject to the model's trained context limit. Use `-c` to override the preset if you have enough memory.
 
-Print client settings without starting a server.
+Use `chonk clients` for additional clients or to detect the Claude Code context automatically.
 
 ```bash
 chonk clients claude-code --port 8080 -c 65536 -np 2

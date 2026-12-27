@@ -179,7 +179,7 @@ def test_readme_navigation(pages):
     assert "source-builds" in pages["README.md"].ids
     visible = re.sub(r"<details\b.*?</details>", "", readme, flags=re.I | re.S)
     for anchor in (
-        "whats-new-in-v242", "v241", "v240", "v23", "v22", "v21",
+        "whats-new-in-v250", "whats-new-in-v242", "v241", "v240", "v23", "v22", "v21",
         "hy41-flash-220b", "nemochonk-95b-and-glm-54-754b", "nemochonk-95b-q8_0-mxfp4-v20",
         "nemochonk-pp32k-prefill", "qwen4-35b-a3b-v20",
     ):

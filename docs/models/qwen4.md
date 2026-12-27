@@ -2,7 +2,7 @@
 
 [Model catalog](README.md) | [Measured configurations](../benchmarks/qwen4.md)
 
-With v2.4.2, `chonk run qwen4` selects `Q5_K_M-F16p` and the host table (about 45.92 GiB together). `chonk run qwen4:Q6_K` selects the larger body. The alias has no automatic draft. The historical 24 GB RTX 3090 run used Unsloth `UD-IQ4_XS` with a separate DFlash-2 draft.
+With v2.5.0, `chonk run qwen4` selects `Q5_K_M-F16p` and the host table (about 45.92 GiB together). `chonk run qwen4:Q6_K` selects the larger body. The alias has no automatic draft. The historical 24 GB RTX 3090 run used Unsloth `UD-IQ4_XS` with a separate DFlash-2 draft.
 
 For Qwen4-35B-A3B, budget about 32 GB of system RAM. Download shard 1 and the host embedding table in place of shard 2.
 

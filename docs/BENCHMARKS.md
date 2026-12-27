@@ -2,7 +2,7 @@
 
 ## v2.4 decode and prefill
 
-The [seven-GPU tables](benchmarks/README.md) and hero chart report v2.4.1 measurements. The v2.4.2 installer and newer source builds came later. Compare each configuration with its own baseline on the same host.
+The [seven-GPU tables](benchmarks/README.md) and hero chart report v2.4.1 measurements. The v2.5.0 release and newer builds came later. Compare each configuration with its own baseline on the same host.
 
 - Cold decode is the geometric mean over three unseen prompts. Warm decode uses two more unseen prompts with the model warmed up. The older v2.0 warm test repeated the same prompt.
 - Decode rates exclude prompt processing. PP5.6K measures prompt tokens per second without a draft. Edit, JSON and agent workloads have separate columns.

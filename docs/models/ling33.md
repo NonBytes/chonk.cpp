@@ -2,17 +2,17 @@
 
 [Model catalog](README.md) | [Measured configurations](../benchmarks/ling33.md)
 
-**Source only.** The v2.4.2 binaries predate `bailingmoe3`. After a [Linux build](../LINUX.md#build), request the exact text pack from the checkout.
+The [v2.5.0 installer](../../README.md#quickstart) includes Ling-3.3-flash text support (`bailingmoe3`). Start with automatic pack selection.
 
 ```bash
-python3 chonk_launch.py --bin-dir llama_src/build/bin run ling33:IQ2_XS
+chonk run ling33
 ```
 
-The catalog default for `chonk run ling33` is `IQ2_XS`. Download all 14 shards of [V3sr/Ling-3.3-flash-chonk-GGUF](https://huggingface.co/V3sr/Ling-3.3-flash-chonk-GGUF). The `IQ2_XS-Q6p` pack totals 161.56 GiB (173,469,926,016 B).
+On CUDA the launcher selects a quant based on available memory and complete packs. To match the benchmark weights, run `chonk run ling33:IQ2_XS`. The [IQ2_XS-Q6p pack](https://huggingface.co/V3sr/Ling-3.3-flash-chonk-GGUF) totals 161.56 GiB (173,469,926,016 B) across 14 shards. The launcher reads checksums from the listing. For manual downloads, get all 14 shards.
 
-Source CUDA can select a different quant automatically. Check for missing parts if loading fails. The launcher discovers shard checksums from the listing. The pre-release tests include a 24 GB RTX 3090 with 62.7 GiB of RAM and NVMe. A separate pinned run used up to 152.7 GiB of resident memory. Plan for [NVMe spill](../LINUX.md#glm-54-deepseek-v41-flash-and-large-moe-models) on smaller hosts.
+Allow for [NVMe spill](../LINUX.md#glm-54-deepseek-v41-flash-and-large-moe-models) on smaller hosts. An RTX 3090 ran with 62.7 GiB RAM and NVMe. The [pinned RTX 3090 run](../benchmarks/ling33.md) used 150.2-151.0 GiB of resident memory.
 
-Drafting is off by default. Add `--force-draft` to the source command for the [DSpark draft](https://huggingface.co/V3sr/Ling-3.3-flash-dspark-chonk-GGUF). This recipe covers text only.
+Drafting is off by default. Run `chonk run ling33 --force-draft` to use the [DSpark draft](https://huggingface.co/V3sr/Ling-3.3-flash-dspark-chonk-GGUF). This recipe covers text only.
 
 ## Files
 

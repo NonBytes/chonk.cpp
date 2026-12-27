@@ -2,7 +2,7 @@
 
 [Model catalog](README.md) | [Measured configurations](../benchmarks/hy41flash.md)
 
-With v2.4.2, `chonk run hy41flash` selects `IQ2_M-Q6p` and DFly2.1. Allow 86.93 GiB on disk including the default draft. The v2.4.1 runs used 48.3-48.4 GiB of host RAM on 12-96 GB GPUs. Leave room for the OS.
+With v2.5.0, `chonk run hy41flash` selects `IQ2_M-Q6p` and DFly2.1. Allow 86.93 GiB on disk including the default draft. The v2.4.1 runs used 48.3-48.4 GiB of host RAM on 12-96 GB GPUs. Leave room for the OS.
 
 Choose a [Hy4.1-flash pack](https://huggingface.co/V3sr/Hy4.1-flash-chonk-GGUF) and download both shards with the same prefix. The engine maps the 33.19 GiB Engram shard on demand, outside VRAM and pinned RAM.
 Pair any `hy_v4_flash` GGUF with the DFly2.1 draft. The default draft is `DFly2.1-Q4_K_M`.

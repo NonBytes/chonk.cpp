@@ -2,7 +2,7 @@
 
 [Model catalog](README.md)
 
-The v2.4.2 launcher supports `chonk run nemo422b`. Use `chonk run nemo422b:IQ2_M` to pin the catalog choice on source builds.
+The v2.5.0 launcher supports `chonk run nemo422b`. Use `chonk run nemo422b:IQ2_M` to pin the catalog choice explicitly.
 
 The [422B repository](https://huggingface.co/V3sr/NemoChonk-Flash-422B-A24B-chonk-GGUF) also lists `IQ2_XS`, `IQ3_XS`, `MXFP4`, `Q4_K_M`, `mtp-MXFP4` and `mmproj`.
 

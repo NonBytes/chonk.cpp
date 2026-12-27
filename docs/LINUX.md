@@ -100,19 +100,32 @@ Start without a draft. Verifying draft tokens can require extra expert uploads e
 
 ### GLM-5.4, DeepSeek-V4.1-Flash and large MoE models
 
-This checkout supports Ling-3.3-flash text inference (`bailingmoe3`). Run `python3 chonk_launch.py --bin-dir llama_src/build/bin run ling33` from the checkout for the 14-shard pack, or `chonk run ling33` once installed. Add `--force-draft` for DSpark. See the [Ling recipe](models/ling33.md) and [supported models](models/README.md) for sizes and checksums. The published v2.4.2 installer predates this support.
+In v2.5.0, run `chonk run ling33` for Ling-3.3-flash text inference (`bailingmoe3`). Add `--force-draft` for DSpark. See the [Ling recipe](models/ling33.md) and [supported models](models/README.md) for pack sizes and checksums.
 
 The launcher also recognizes GLM-5.4 (`glm-loop`), GLM-5.3-Flash (`glm5-next`), NemoChonk-Flash-422B, DeepSeek-V4.1-Flash (`deepseek41`), MiniMax-M3, Kimi-K3.1, Step-3.5 and Mistral-Large-4.
 
 For large MoEs on CUDA, the launcher uses the expert cache unless the GGUF layout shows that the model fits in VRAM. With automatic memory selection, it maps the file (`-lm auto`) above 0.75x free RAM and enables direct NVMe reads for missing experts above 1.2x free RAM. Hy4.1-flash excludes the lazily mapped Engram shard from its pinned-memory calculation.
 
-HostTier caches experts in system RAM. It defaults to off in v2.4.2. On `main`, the engine enables it automatically when mapped expert data exceeds 1.2x free RAM and can spill to NVMe. Disabling direct I/O or reserving the loop-carry cache suppresses automatic HostTier selection.
+HostTier caches experts in system RAM. When a large MoE spills to NVMe with direct I/O and the CUDA expert cache, `chonk run` sets four defaults unless you use `--pin-experts`.
+
+| Environment default | Effect |
+| --- | --- |
+| `CHONK_HOST_RESERVATIONS=1` | Reserve host memory for the cache. |
+| `CHONK_TIER_ENGINE=1` | Manage expert placement across memory tiers. |
+| `CHONK_PREFILL_TIER=1` | Use the cache during prompt prefill. |
+| `CHONK_HOST_PAGEABLE_EXPAND=1` | Use pageable RAM when the pinned allocation falls short. |
+
+Set any variable to `0` in the environment to turn it off. Disabling reservations also skips automatic pageable expansion. `CHONK_FAST_STARTUP=1` skips both the prefill and pageable expansion defaults. Explicit settings take precedence. Use `--moe-cache-host-mib 0` to disable HostTier entirely.
+
+The engine can also select HostTier automatically above 1.2x free RAM. Disabling direct I/O or reserving the loop-carry cache suppresses that selection.
+
+CPK4 fast-open checks the header and index with SHA-256 and spot-checks 64 B samples per expert shard. On untrusted storage, set `CHONK_EXPERT_PACK_VERIFY_STARTUP=1` to verify the full pack against the source shards at startup and `CHONK_EXPERT_PACK_VERIFY_READS=1` to check each packed read. To verify the full payload offline, run `python3 scripts/pack_cpk4.py verify -m SHARD*.gguf -o PACK.cpk4` with the original shards.
 
 GLM-5.4 maps the model even if file size or free RAM is unknown. On CUDA cards up to 24 GB, a single slot defaults to `-c 4096 -ub 512`. Use `-c` for a larger context. The launcher adds `--swa-full` when using a draft. See [GLM-5.4 measurements and limits](BENCHMARKS.md#day-1-glm-54-and-deepseek-v41-flash-support).
 
 | CUDA launcher option | Effect |
 | --- | --- |
-| `--moe-cache-host-mib N` | Set a HostTier budget in MiB. Use `0` to disable it or omit the option for the engine default. Only raw `llama-server` accepts `auto`. |
+| `--moe-cache-host-mib N` | Set a HostTier budget in MiB. Use `0` to disable it or omit the option for automatic sizing. Only raw `llama-server` accepts `auto`. |
 | `--nvme-direct-decode auto\|on\|off` | Direct I/O for missing experts during decode. `auto` follows the large-MoE rule above |
 | `--nvme-threads N` | Reader threads for direct I/O, 1 to 32 |
 | `--nvme-qd N` | Reads in flight on Windows, 1 to 64. The default is 16. Linux reads with threads instead |

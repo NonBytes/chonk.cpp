@@ -2,7 +2,7 @@
 
 [Model catalog](README.md)
 
-Use `chonk serve MODEL.gguf --preset auto` with a local GGUF. These are architecture names for presets, with no v2.4.2 download alias, fixed quant, automatic draft or projector. Verify all files against the provider's listing.
+Use `chonk serve MODEL.gguf --preset auto` with a local GGUF. These are architecture names for presets, with no v2.5.0 download alias, fixed quant, automatic draft or projector. Verify all files against the provider's listing.
 
 | Model | GGUF Architecture | Notes |
 | - | - | - |
