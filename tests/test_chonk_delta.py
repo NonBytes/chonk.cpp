@@ -129,6 +129,27 @@ def test_slot_05_preserves_every_upstream_edit():
         base_repo = Path(llama_src) if llama_src else (ROOT / "llama_src")
         if not llama_src and not (base_repo / ".git").exists():
             pytest.skip("Set CHONK_LLAMA_SRC to verify per-slot upstream line budgets against pinned base")
+        slot15_patch = delta.git("show", "98632185aa1d0d7e1579678c539b15296d96781e:patches/chonk-v2.4.patch",
+                                 cwd=ROOT)
+        prior15 = delta.parse_patch(slot15_patch)
+        polish15_stats = delta.patch_stats(prior15, files, M["upstream_allowlist"],
+                                           base_repo=base_repo, base_commit=M["base_commit"])
+        if polish15_stats:
+            delta.check_budget(polish15_stats, {
+                "slot": "15-polish",
+                "max_upstream_files": 2,
+                "max_upstream_add": 32,
+                "max_upstream_del": 2,
+                "allowed_upstream_paths": [
+                    "src/llama-moe-cache.cpp",
+                    "tools/server/server-context.cpp",
+                ],
+                "upstream_file_budgets": {
+                    "src/llama-moe-cache.cpp": {"add": 6, "del": 0},
+                    "tools/server/server-context.cpp": {"add": 26, "del": 2},
+                },
+            })
+            files = prior15
         for index, parent in ((10, "a0ded092871443600cc2e54bd80e7b780ae2161f"),
                               (9, "89dda795846efa29a98072c053ca8d0ffc2242ce"),
                               (8, "4dbf64f88b8d62047deb5d3e488b85db004aff67"),
