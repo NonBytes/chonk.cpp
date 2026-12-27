@@ -100,7 +100,7 @@ Start without a draft. Verifying draft tokens can require extra expert uploads e
 
 ### GLM-5.4, DeepSeek-V4.1-Flash and large MoE models
 
-This checkout supports Ling-3.3-flash text inference (`bailingmoe3`). Run `python3 chonk_launch.py --bin-dir llama_src/build/bin run ling33` from the checkout for the 14-shard pack, or `chonk run ling33` once installed. Add `--force-draft` for DSpark. See [supported models](../README.md#supported-models) for sizes and checksums. The published v2.4.2 installer predates this support.
+This checkout supports Ling-3.3-flash text inference (`bailingmoe3`). Run `python3 chonk_launch.py --bin-dir llama_src/build/bin run ling33` from the checkout for the 14-shard pack, or `chonk run ling33` once installed. Add `--force-draft` for DSpark. See the [Ling recipe](models/ling33.md) and [supported models](models/README.md) for sizes and checksums. The published v2.4.2 installer predates this support.
 
 The launcher also recognizes GLM-5.4 (`glm-loop`), GLM-5.3-Flash (`glm5-next`), NemoChonk-Flash-422B, DeepSeek-V4.1-Flash (`deepseek41`), MiniMax-M3, Kimi-K3.1, Step-3.5 and Mistral-Large-4.
 

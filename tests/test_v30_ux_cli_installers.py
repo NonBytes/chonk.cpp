@@ -140,17 +140,42 @@ def test_serve_takes_a_local_file_and_plain_model_is_unchanged(capsys):
 
 
 def test_catalog_matches_the_readme():
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    pages = {p.stem: p.read_text(encoding="ascii").splitlines() for p in (ROOT / "docs/models").glob("*.md")}
     for pack in cl.MODEL_PACKS:
         for f in (*pack.files, *filter(None, [pack.draft])):
             if f.sha256 is None:
                 continue
             repo = f.source_repo or pack.repo
             revs = (f.revision, "main") if f.revision else ("main",)
-            row = next(line for line in readme.splitlines()
-                       if any(f"{repo}/resolve/{rev}/{f.name})" in line for rev in revs)
-                       and "`" in line and f.sha256 in line)
-            assert f"{f.size:,}" in row, f.name
+            links = [f"[`{f.name}`](https://huggingface.co/{repo}/resolve/{rev}/{f.name})" for rev in revs]
+            rows = [line for line in pages[pack.alias] if any(line.startswith(f"| {link} |") for link in links)]
+            assert len(rows) == 1, f.name
+            assert f"({f.size:,} B) | `{f.sha256}` |" in rows[0], f.name
+
+
+def test_model_download_rows_match_published_catalog():
+    expected = {
+        "cascade3": (3, "b9754b577dd49dd07c4323123f08681e8b6e9063abbb3dc437eaedb4c35c0031"),
+        "glm47flash": (1, "1f9bfe73509c418f044a2f672de11e21676e29ad9d9e7d87c2f8427a7873d338"),
+        "glm54": (3, "3cd6b2dc7044d8c8c35980424216fe0d0fe839d537c746e8a0e2a9d05d4b65ed"),
+        "hy41flash": (13, "5c8024a2c342079fb88498c8a6ca351b417c7795b8ecbc35b151c4558cf16020"),
+        "ling33": (1, "e9bc9793c12df66fd82d523ed475d2240341a3622d6892d323c067e2e9c6b00d"),
+        "nemochonk": (4, "947e1884186e14c36df617376c08a7166b1c8cda3e05510a7ed0503d9bd53d65"),
+        "ornith15": (4, "a35944b46e6c888d5567222f6b6fe7b910628aece966ae5eb3a17b2d638cf975"),
+        "qwen4": (6, "d0190bf7db039ff7bc9eebcbddb2cce81fbb1692a0fc0fc16731264108ae35f3"),
+    }
+    rows = {}
+    for page in (ROOT / "docs/models").glob("*.md"):
+        files = [line for line in page.read_text(encoding="ascii").splitlines()
+                 if line.startswith("| ") and "/resolve/" in line]
+        if files:
+            rows[page.stem] = files
+    assert rows.keys() == expected.keys()
+    assert sum(map(len, rows.values())) == 35
+    assert sum(bool(re.search(r"`[0-9a-f]{64}`", line)) for files in rows.values() for line in files) == 31
+    for name, (count, digest) in expected.items():
+        assert len(rows[name]) == count, name
+        assert hashlib.sha256("\n".join(rows[name]).encode("ascii")).hexdigest() == digest, name
 
 
 # ---------------------------------------------------------------- Hub listing

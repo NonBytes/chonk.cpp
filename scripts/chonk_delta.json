@@ -296,6 +296,7 @@
     "common/chonk",
     "ggml/src/ggml-cuda/chonk/",
     "ggml/src/ggml-cpu/chonk/",
+    "ggml/src/ggml-vulkan/vulkan-shaders/",
     "ggml/include/ggml-chonk",
     "tests/chonk/",
     "docs/chonk/",
@@ -431,7 +432,16 @@
     "test-chonk-fast-startup",
     "test-chonk-union-direct",
     "test-chonk-union-oracle",
-    "test-chonk-union-off"
+    "test-chonk-union-off",
+    "test-chonk-v26-gemv-rpb",
+    "test-chonk-chpk",
+    "test-chonk-adaptive-spec",
+    "test-chonk-adaptive-spec-0-union-0",
+    "test-chonk-adaptive-spec-0-union-1",
+    "test-chonk-adaptive-spec-1-union-0",
+    "test-chonk-adaptive-spec-1-union-1",
+    "test-chonk-adaptive-spec-10-union-0",
+    "test-chonk-adaptive-spec-10-union-1"
   ],
   "build_targets": [
     "test-chonk-prefill",
@@ -483,7 +493,10 @@
     "test-chonk-spec-union",
     "test-chonk-expert-pack",
     "test-chonk-linux-reader",
-    "test-chonk-fast-startup"
+    "test-chonk-fast-startup",
+    "test-chonk-v26-gemv-rpb",
+    "test-chonk-chpk",
+    "test-chonk-adaptive-spec"
   ],
   "slots": [
     {
@@ -996,6 +1009,140 @@
       ],
       "flags": [
         "CHONK_SPEC_UNION_ORACLE"
+      ],
+      "required_receipts": []
+    },
+    {
+      "slot": "18",
+      "milestone": "v2.6",
+      "max_upstream_files": 2,
+      "max_upstream_add": 42,
+      "max_upstream_del": 2,
+      "allowed_upstream_paths": [
+        "ggml/src/ggml-cuda/mmvq.cu",
+        "src/llama-moe-cache.cpp"
+      ],
+      "upstream_file_budgets": {
+        "ggml/src/ggml-cuda/mmvq.cu": {
+          "add": 13,
+          "del": 0
+        },
+        "src/llama-moe-cache.cpp": {
+          "add": 29,
+          "del": 2
+        }
+      },
+      "added_engine_files": [
+        "ggml/src/ggml-cuda/chonk/iq-lop3-gemv.cuh",
+        "src/chonk/vram-rpb-admit.h",
+        "tests/chonk/test-chonk-v26-gemv-rpb.cpp"
+      ],
+      "running_added_count": 214,
+      "new_ctests": [
+        "test-chonk-v26-gemv-rpb"
+      ],
+      "flags": [
+        "CHONK_IQ_LOP3_GEMV",
+        "CHONK_VRAM_RPB_ADMIT"
+      ],
+      "required_receipts": []
+    },
+    {
+      "slot": "19",
+      "milestone": "v2.6",
+      "max_upstream_files": 10,
+      "max_upstream_add": 392,
+      "max_upstream_del": 32,
+      "added_upstream_paths": [
+        "ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp",
+        "ggml/src/ggml-vulkan/ggml-vulkan-common.h",
+        "ggml/src/ggml-vulkan/ggml-vulkan-types.h",
+        "ggml/src/ggml-vulkan/ggml-vulkan.cpp",
+        "ggml/src/ggml-vulkan/vulkan-shaders/mul_mmq_cm1.comp",
+        "ggml/src/ggml-vulkan/vulkan-shaders/mul_mmq_cm1_funcs.glsl",
+        "ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp"
+      ],
+      "allowed_upstream_paths": [
+        "common/speculative.cpp",
+        "common/speculative.h",
+        "ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp",
+        "ggml/src/ggml-vulkan/ggml-vulkan-common.h",
+        "ggml/src/ggml-vulkan/ggml-vulkan-types.h",
+        "ggml/src/ggml-vulkan/ggml-vulkan.cpp",
+        "ggml/src/ggml-vulkan/vulkan-shaders/mul_mmq_cm1.comp",
+        "ggml/src/ggml-vulkan/vulkan-shaders/mul_mmq_cm1_funcs.glsl",
+        "ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp",
+        "tools/server/server-context.cpp"
+      ],
+      "upstream_file_budgets": {
+        "common/speculative.cpp": {
+          "add": 94,
+          "del": 3
+        },
+        "common/speculative.h": {
+          "add": 2,
+          "del": 0
+        },
+        "ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp": {
+          "add": 10,
+          "del": 9
+        },
+        "ggml/src/ggml-vulkan/ggml-vulkan-common.h": {
+          "add": 7,
+          "del": 3
+        },
+        "ggml/src/ggml-vulkan/ggml-vulkan-types.h": {
+          "add": 4,
+          "del": 0
+        },
+        "ggml/src/ggml-vulkan/ggml-vulkan.cpp": {
+          "add": 186,
+          "del": 9
+        },
+        "ggml/src/ggml-vulkan/vulkan-shaders/mul_mmq_cm1.comp": {
+          "add": 31,
+          "del": 3
+        },
+        "ggml/src/ggml-vulkan/vulkan-shaders/mul_mmq_cm1_funcs.glsl": {
+          "add": 7,
+          "del": 4
+        },
+        "ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp": {
+          "add": 5,
+          "del": 0
+        },
+        "tools/server/server-context.cpp": {
+          "add": 46,
+          "del": 1
+        }
+      },
+      "added_engine_files": [
+        "common/chonk-adaptive-spec.h",
+        "common/chonk-chpk-mamba.hpp",
+        "common/chonk-chpk.hpp",
+        "ggml/src/ggml-vulkan/vulkan-shaders/count_experts_tiny.comp",
+        "ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vecq_id_grouped.comp",
+        "tests/chonk/31-chpk.cmake",
+        "tests/chonk/40-adaptive-spec.cmake",
+        "tests/chonk/test-chonk-adaptive-spec.cpp",
+        "tests/chonk/test-chonk-chpk.cpp"
+      ],
+      "running_added_count": 223,
+      "new_ctests": [
+        "test-chonk-chpk",
+        "test-chonk-adaptive-spec",
+        "test-chonk-adaptive-spec-0-union-0",
+        "test-chonk-adaptive-spec-0-union-1",
+        "test-chonk-adaptive-spec-1-union-0",
+        "test-chonk-adaptive-spec-1-union-1",
+        "test-chonk-adaptive-spec-10-union-0",
+        "test-chonk-adaptive-spec-10-union-1"
+      ],
+      "flags": [
+        "CHONK_ADAPTIVE_SPEC",
+        "CHONK_PROMPT_CACHE_DIR",
+        "GGML_VK_IQ_GROUPED",
+        "GGML_VK_XE2_CM1_I8"
       ],
       "required_receipts": []
     }

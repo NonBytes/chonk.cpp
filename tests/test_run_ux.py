@@ -381,6 +381,110 @@ def test_doctor_optional_notice(monkeypatch, capsys):
     assert "CHONK-W202" not in capsys.readouterr().err
 
 
+SPILL_KEYS = {"CHONK_HOST_RESERVATIONS", "CHONK_HOST_PAGEABLE_EXPAND", "CHONK_TIER_ENGINE", "CHONK_PREFILL_TIER"}
+
+
+def spill_plan(monkeypatch, capsys, host, *flags):
+    monkeypatch.setattr(cl, "_run_facts", lambda *_: host)
+    assert cl.main(["run", "ling33", "--os", host.system, "--ram-gib", str(host.ram), "--threads", "8",
+                    "--dry-run", "--json", *flags]) == 0
+    return json.loads(capsys.readouterr().out)
+
+
+@pytest.mark.parametrize("available,expected", [(15.99, None), (16, 4096), (48.49, 37120), (100, 49152)])
+def test_linux_spill_defaults(monkeypatch, capsys, available, expected):
+    data = spill_plan(monkeypatch, capsys, replace(LINUX, available=available))
+    env, cmd = data["env"], data["cmd"]
+    assert data["memory_estimate"]["spill"] > 0
+    assert env["LLAMA_MOE_CACHE_DIRECT_IO"] == env["CHONK_NVME_DIRECT_DECODE"] == "1"
+    assert all(env[key] == "1" for key in SPILL_KEYS)
+    assert "CHONK_NVME_IORING" not in env and "CHONK_NVME_READ_FIXED" not in env
+    if expected is None:
+        assert "--moe-cache-host-mib" not in cmd
+    else:
+        assert cmd.count("--moe-cache-host-mib") == 1
+        assert int(cmd[cmd.index("--moe-cache-host-mib") + 1]) == expected
+
+
+@pytest.mark.parametrize("budget", ["0", "8192"])
+def test_spill_overrides(monkeypatch, capsys, budget):
+    for key in (*SPILL_KEYS, "CHONK_NVME_READ_FIXED"):
+        monkeypatch.setenv(key, "0")
+    monkeypatch.setenv("CHONK_NVME_IORING", "1")
+    data = spill_plan(monkeypatch, capsys, replace(LINUX, available=48), "--moe-cache-host-mib", budget)
+    assert SPILL_KEYS.isdisjoint(data["env"]) and "CHONK_NVME_READ_FIXED" not in data["env"]
+    cmd = data["cmd"]
+    assert cmd.count("--moe-cache-host-mib") == 1 and cmd[cmd.index("--moe-cache-host-mib") + 1] == budget
+
+
+@pytest.mark.parametrize("host", [replace(LINUX, available=48), WIN])
+def test_spill_ioring_opt_in(monkeypatch, capsys, host):
+    monkeypatch.setenv("CHONK_NVME_IORING", "1")
+    data = spill_plan(monkeypatch, capsys, host)
+    env, cmd = data["env"], data["cmd"]
+    assert "CHONK_NVME_IORING" not in env
+    if host.system == "linux":
+        assert env["CHONK_NVME_READ_FIXED"] == "1"
+    else:
+        assert "CHONK_NVME_READ_FIXED" not in env
+        assert int(cmd[cmd.index("--moe-cache-host-mib") + 1]) == data["memory_estimate"]["pin"] * 1024
+
+
+@pytest.mark.parametrize("host,flags", [(LINUX, []), (replace(LINUX, available=48), ["--pin-experts"])])
+def test_pinned_skips_spill_defaults(monkeypatch, capsys, host, flags):
+    monkeypatch.setenv("CHONK_NVME_IORING", "1")
+    data = spill_plan(monkeypatch, capsys, host, *flags)
+    assert bool(data["memory_estimate"]["spill"]) == bool(flags)
+    assert SPILL_KEYS.isdisjoint(data["env"]) and "CHONK_NVME_READ_FIXED" not in data["env"]
+    assert data["env"].get("CHONK_NVME_DIRECT_DECODE") != "1"
+    assert "--moe-cache-host-mib" not in data["cmd"]
+
+
+def test_spill_reservations_disabled(monkeypatch, capsys):
+    monkeypatch.setenv("CHONK_HOST_RESERVATIONS", "0")
+    env = spill_plan(monkeypatch, capsys, replace(LINUX, available=48))["env"]
+    assert "CHONK_HOST_RESERVATIONS" not in env and "CHONK_HOST_PAGEABLE_EXPAND" not in env
+    assert env["CHONK_TIER_ENGINE"] == env["CHONK_PREFILL_TIER"] == "1"
+
+
+@pytest.mark.parametrize("host,overrides,mode,budget", [
+    (replace(LINUX, available=48), {}, "linux-direct", "36864 MiB"),
+    (replace(LINUX, available=48), {"CHONK_NVME_IORING": "1"}, "linux-ioring-fixed", "36864 MiB"),
+    (replace(LINUX, available=48), {"CHONK_NVME_IORING": "1", "CHONK_NVME_READ_FIXED": "0"}, "linux-ioring", "36864 MiB"),
+    (replace(LINUX, available=48), {"CHONK_HOST_TIER_MIB": "0"}, "linux-direct", "off"),
+    (replace(LINUX, available=48), {"CHONK_HOST_TIER_MIB": "8192"}, "linux-direct", "8192 MiB"),
+    (replace(LINUX, available=48), {"LLAMA_ARG_MOE_CACHE_HOST_MIB": "0"}, "linux-direct", "off"),
+    (WIN, {"LLAMA_ARG_MOE_CACHE_HOST_MIB": "8192"}, "windows-iocp", "8192 MiB"),
+    (WIN, {"CHONK_NVME_IORING": "1"}, "windows-iocp", "57600 MiB"),
+    (replace(LINUX, available=48, direct=False), {}, "mmap", "off"),
+    (LINUX, {}, "pinned", "off"),
+])
+def test_fit_before_download(monkeypatch, capsys, host, overrides, mode, budget):
+    for key, value in overrides.items():
+        monkeypatch.setenv(key, value)
+    files = [cl.HubFile(f"Ling-IQ2_XS-{i:05d}-of-00002.gguf", 80 * cl.GIB) for i in (1, 2)]
+    monkeypatch.setattr(cl, "_hub_listing", lambda repo: files)
+    monkeypatch.setattr(cl, "_run_facts", lambda *_: host)
+    monkeypatch.setattr(cl, "_override_compute_cap", lambda **kw: "8.6")
+    monkeypatch.setattr(cl, "read_mem_available_bytes", lambda: host.available * cl.GIB)
+    monkeypatch.setattr(cl, "preflight_download", lambda hub, plan: None)
+
+    before, started = [], []
+    monkeypatch.setattr(cl, "download_hub_model", lambda hub: before.append(capsys.readouterr().err))
+    monkeypatch.setattr(cl.subprocess, "run",
+                        lambda cmd, **kw: started.append((cmd, kw["env"])) or SimpleNamespace(returncode=0))
+    assert cl.main(["run", "ling33", "--os", host.system, "--threads", "8", "--vram-gib", "24"]) == 0
+    assert len(before) == 1
+    line, = [s for s in before[0].splitlines() if s.startswith("[chonk] Fit:")]
+    assert XS in line and "download 160.00 GiB" in line and f"RAM {host.available:.2f} GiB" in line
+    assert f"HostTier {budget} | I/O {mode} |" in line
+    cmd, env = started[0]
+    assert overrides.items() <= env.items()
+    if "CHONK_HOST_TIER_MIB" in overrides or "LLAMA_ARG_MOE_CACHE_HOST_MIB" in overrides:
+        assert "--moe-cache-host-mib" not in cmd
+    assert ("fits without spill" if host == LINUX else "minimizes disk spill") in line
+
+
 def test_successful_run_with_mocked_server(monkeypatch, capsys):
     started = []
     monkeypatch.setattr(cl, "_run_facts", lambda *_: WIN)
@@ -396,6 +500,8 @@ def test_successful_run_with_mocked_server(monkeypatch, capsys):
     cmd, env = started[1]
     assert env["CHONK_PIN_BUDGET_GIB"] == "56.25" and env["CHONK_NVME_DIRECT_DECODE"] == "1"
     assert cmd[cmd.index("-lm") + 1] == "auto"
+    assert all(env[key] == "1" for key in SPILL_KEYS)
+    assert cmd[cmd.index("--moe-cache-host-mib") + 1] == "57600"
     assert "CHONK-E102" in capsys.readouterr().err
 
 

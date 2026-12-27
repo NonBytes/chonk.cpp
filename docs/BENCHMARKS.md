@@ -2,13 +2,15 @@
 
 ## v2.4 decode and prefill
 
-The [seven-GPU tables](../README.md#gpus--speed) and hero chart report v2.4.1 measurements. The v2.4.2 installer and newer source builds came later. Compare each configuration with its own baseline on the same host.
+The [seven-GPU tables](benchmarks/README.md) and hero chart report v2.4.1 measurements. The v2.4.2 installer and newer source builds came later. Compare each configuration with its own baseline on the same host.
 
 - Cold decode is the geometric mean over three unseen prompts. Warm decode uses two more unseen prompts with the model warmed up. The older v2.0 warm test repeated the same prompt.
 - Decode rates exclude prompt processing. PP5.6K measures prompt tokens per second without a draft. Edit, JSON and agent workloads have separate columns.
 - The untuned CPU baseline used the same build with `-ot "ffn_.*_exps=CPU"`, `LLAMA_MOE_CACHE_IN_GRAPH=0` and no draft. The default chonk runs used the expert cache, unpruned routing and a draft. The ratios include the effects of both caching and drafting.
 
 Hy4.1-flash used V3sr `IQ2_M-Q6p` with DFly2.1 `Q4_K_M`. NemoChonk-95B used ISTA-DASLab GSQ-RCO `IQ3_XXS` with MTP-2. The `nemochonk` alias and the v2.0 tables use V3sr `Q8_0-MXFP4`.
+
+See [methodology](benchmarks/methodology.md), [serving](benchmarks/serving.md) and [quality](benchmarks/quality.md) for the separate comparisons.
 
 ### Where to find the evidence
 
@@ -328,7 +330,7 @@ With `n_match=12`, all six edits in the three-GPU rerun matched the archived con
 
 ## Model downloads and SHA-256 checksums
 
-See [supported models](../README.md#supported-models) for download links, file sizes and SHA-256 checksums.
+See [supported models](models/README.md) for download links, file sizes and SHA-256 checksums.
 
 ## Quantization error
 

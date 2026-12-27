@@ -5157,6 +5157,10 @@ def _local_memory(args, plan, hub):
     return h, p
 
 
+def _host_tier_env():
+    return os.getenv("LLAMA_ARG_MOE_CACHE_HOST_MIB") or os.getenv("CHONK_HOST_TIER_MIB")
+
+
 def _guard_run(args, plan, memory, *, final):
     if not memory or (args.dry_run and args.ram_gib is None and args.sm is None):
         return plan
@@ -5183,10 +5187,8 @@ def _guard_run(args, plan, memory, *, final):
     errors = [str(d) for d in issues if d.severity == "ERROR"]
     if errors and not (args.print_cmd or args.dry_run):
         raise LaunchConfigError("\n".join(errors))
-    if not final:
-        return plan
     for d in issues:
-        if d.code != "CHONK-W202":
+        if final and d.code != "CHONK-W202":
             print(d, file=sys.stderr)
         if d.code == "CHONK-E102" and plan.profile.use_cmoe:
             if mode == "none":
@@ -5207,6 +5209,27 @@ def _guard_run(args, plan, memory, *, final):
             cmd[cmd.index("--moe-cache-host-mib") + 1] = "0"
     elif p.spill and p.direct and not args.pin_experts and plan.profile.use_cmoe:
         env.update(LLAMA_MOE_CACHE_DIRECT_IO="1", CHONK_NVME_DIRECT_DECODE="1")
+        defaults = ["CHONK_HOST_RESERVATIONS", "CHONK_TIER_ENGINE", "CHONK_PREFILL_TIER"]
+        if os.getenv("CHONK_HOST_RESERVATIONS", "").strip() != "0":
+            defaults.append("CHONK_HOST_PAGEABLE_EXPAND")
+        if h.system == "linux" and os.getenv("CHONK_NVME_IORING", "").strip() == "1":
+            defaults.append("CHONK_NVME_READ_FIXED")
+        for key in defaults:
+            if key not in os.environ:
+                env.setdefault(key, "1")
+        if args.moe_cache_host_mib is None and not _host_tier_env():
+            host_gib = 0
+            if h.system == "linux":
+                host_gib = min(48, p.weights, p.pin, h.available - p.model.extra_host - 12)
+            elif h.system == "windows":
+                host_gib = min(p.pin, p.weights)
+            if host_gib >= 4:
+                flag = "--moe-cache-host-mib"
+                budget = str(int(host_gib * 4) * 256)
+                if flag not in cmd:
+                    cmd.extend([flag, budget])
+                elif cmd[cmd.index(flag) + 1] == "0":
+                    cmd[cmd.index(flag) + 1] = budget
     if p.spill and plan.profile.use_cmoe and not args.pin_experts and cmd[cmd.index("-lm") + 1] == "none":
         cmd[cmd.index("-lm") + 1] = "auto"
     updated = replace(plan, cmd=cmd, env=env)
@@ -5493,6 +5516,37 @@ def _fs_key(folder: Path) -> Any:
         return ancestor.stat().st_dev
     except OSError:
         return str(ancestor.anchor or ancestor)
+
+
+def _download_fit(hub, plan, memory):
+    h, p = memory or (None, None)
+    files = hub.all_files()
+    total = sum(f.size for f in files) if all(f.size is not None for f in files) else None
+    ram = f"{h.available:.2f} GiB" if h else _gib(free_host_ram(hub))
+    cmd = plan.cmd
+    host = cmd[cmd.index("--moe-cache-host-mib") + 1] if "--moe-cache-host-mib" in cmd else _host_tier_env()
+    tier = "off" if not host or host == "0" else f"{host} MiB" if host.isdecimal() else host
+    system = h.system if h else plan.os_name
+
+    def enabled(key, default=""):
+        return plan.env.get(key, os.getenv(key, default)).strip() == "1"
+
+    mode = cmd[cmd.index("-lm") + 1] if "-lm" in cmd else "mmap"
+    io = "mmap"
+    if mode == "none" or enabled("LLAMA_MOE_PIN_EXPERTS"):
+        io = "pinned"
+    elif enabled("CHONK_NVME_DIRECT_DECODE") and enabled("LLAMA_MOE_CACHE_DIRECT_IO"):
+        if system == "windows":
+            io = "windows-iocp" if enabled("CHONK_NVME_IOCP", "1") else "windows-direct"
+        elif system == "linux":
+            io = "linux-direct"
+            if enabled("CHONK_NVME_IORING"):
+                io = "linux-ioring-fixed" if enabled("CHONK_NVME_READ_FIXED") else "linux-ioring"
+    elif p and not p.spill and mode == "auto":
+        io = "pinned"
+    reason = p.reason if p else ("catalog selection" if hub.files[0].tag else "repository selection")
+    return (f"[chonk] Fit: {hub.quant} | download {_gib(total)} | RAM {ram} available | "
+            f"HostTier {tier} | I/O {io} | {reason}")
 
 
 def preflight_download(hub: HubModel, plan: LaunchPlan) -> None:
@@ -6525,8 +6579,10 @@ def main(argv: list[str] | None = None) -> int:
             if draft_guard_note:
                 plan = replace(plan, notes=(*plan.notes, draft_guard_note))
             if hub is not None and not plan_only:
-                _guard_run(args, plan, getattr(args, "run_memory", None), final=False)
+                preview = getattr(args, "run_memory", None)
+                plan = _guard_run(args, plan, preview, final=False)
                 preflight_download(hub, plan)
+                print(_download_fit(hub, plan, preview), file=sys.stderr)
                 download_hub_model(hub)
                 plan = plan_for_engine(args, hub, decision)
                 if draft_guard_note:

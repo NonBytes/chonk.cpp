@@ -450,8 +450,19 @@ def test_openwebui_background_requests_are_off(capsys):
 
 def test_docs_and_installers_give_commands_that_work():
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    quickstart = readme.split("## Quickstart")[1].split("### Supported models")[0]
-    assert "--preset auto" in quickstart and "sha256sum --check --ignore-missing SHA256SUMS.txt" in quickstart
+    quickstart = readme.split("## Quickstart")[1].split("## Models", 1)[0]
+    assert "--preset auto" in quickstart and "chonk doctor" in quickstart
+    assert "chonk run nemochonk" in quickstart
+    assert "curl.exe -i http://localhost:8080/health" in quickstart
+    assert "curl -i http://localhost:8080/health" in quickstart
+    assert "powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1 -Version v2.4.2" in quickstart
+    assert "bash install.sh --version v2.4.2" in quickstart
+    for extension in ("sh", "ps1"):
+        assert f"https://raw.githubusercontent.com/V3sr/chonk.cpp/v2.4.2/scripts/install.{extension}" in quickstart
+    assert "](docs/V2_RELEASE_ROADMAP.md#manual-verification)" in quickstart
+    guide = (ROOT / "docs/V2_RELEASE_ROADMAP.md").read_text(encoding="ascii")
+    verification = guide.split("## Manual verification\n")[1].split("\n## ")[0]
+    assert "sha256sum --check --ignore-missing SHA256SUMS.txt" in verification
     assert "ackend cuda" not in quickstart and "WSL2" in quickstart
     for script in ("install.sh", "install.ps1"):
         text = (ROOT / "scripts" / script).read_text(encoding="utf-8")

@@ -374,7 +374,17 @@ def test_install_ps1_dry_run_and_fail_closed_checksum(
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("rel", [
-    "README.md", "docs/BENCHMARKS.md", "docs/LINUX.md", "docs/CLIENTS.md", "docs/V2_RELEASE_ROADMAP.md",
+    "README.md", "scripts/README.md", "docs/BENCHMARKS.md", "docs/LINUX.md", "docs/CLIENTS.md",
+    "docs/V2_RELEASE_ROADMAP.md", "docs/README.md", "docs/releases.md", "docs/troubleshooting.md",
+    "docs/contributors.md",
+    *(f"docs/models/{name}.md" for name in (
+        "README", "hy41flash", "nemochonk", "nemo422b", "ling33", "glm54", "glm47flash",
+        "glm53flash", "deepseek41", "qwen4", "ornith15", "cascade3", "other-moe",
+    )),
+    *(f"docs/benchmarks/{name}.md" for name in (
+        "README", "methodology", "serving", "quality", "hy41flash", "nemochonk", "glm54", "qwen4", "ling33",
+    )),
+    *(f"docs/architecture/{name}.md" for name in ("README", "expert-cache", "engine-routing")),
 ])
 def test_release_docs_are_ascii_lf(rel):
     data = (ROOT / rel).read_bytes()
@@ -394,30 +404,35 @@ def test_roadmap_doc_clean_and_readme_links_valid() -> None:
     assert "\u2013" not in readme, "En dash found in README.md"
     assert "Not reported" not in readme, "Unwanted 'Not reported' cell found in README.md"
     assert not re.search(r"slot\s*#", readme, flags=re.IGNORECASE), "Internal 'Slot #' reference found in README.md"
-    assert "09d3048" not in readme, "Stale 09d3048 reference found in README.md"
-    assert "865.6" not in readme, "Stale 865.6 reference found in README.md"
+    docs = ROOT / "docs"
+    for page in (ROOT / "README.md", docs / "BENCHMARKS.md", docs / "releases.md",
+                 *(docs / "benchmarks").rglob("*.md"), *(docs / "models").rglob("*.md")):
+        content = page.read_text(encoding="utf-8")
+        for stale in ("09d3048", "865.6", "card5_v11_to_v20"):
+            assert stale not in content, f"Stale {stale} reference found in {page}"
     assert "5090ef2882aa8c665218b633b840ef48afd186c0" in readme
-    assert "bf4c4512cafa7eebccbb627236f26d75e8d6fa78" in readme
-    assert "2f2ac13" in readme
+    assert "d5d8624d6769f3e52f4939850d9fddd215af7163" in readme
+    assert "2f2ac13" in (ROOT / "docs/benchmarks/nemochonk.md").read_text(encoding="ascii")
     assert "scripts/install.sh" in readme
     assert "scripts/install.ps1" in readme
     assert "docs/BENCHMARKS.md" in readme
-    for asset in (
-        "docs/visuals_v2/chonk_v24_hero_dark.png",
-        "docs/visuals_v2/chonk_v24_hero_light.png",
-        "docs/visuals_v2/chonk_v24_arch_dark.png",
-        "docs/visuals_v2/chonk_v24_arch_light.png",
-        "docs/visuals_v2/chonk_v2_5090_8agent_race_readme.gif",
-        "docs/charts_v2/card_v24_cold_speedups_dark.png",
-        "docs/charts_v2/card_v24_cold_speedups_light.png",
-        "docs/charts_v2/card3_quality_and_vram_envelope_dark.png",
-        "docs/charts_v2/card3_quality_and_vram_envelope_light.png",
-        "docs/charts_v2/card1_qwen4_exact_3090_dark.png",
-        "docs/charts_v2/card4_multiuser_scaling_dark.png",
-    ):
-        assert asset in readme, f"Missing expected visual asset in README.md: {asset}"
-        assert (ROOT / asset).is_file(), f"Missing visual asset on disk: {asset}"
-    assert "card5_v11_to_v20" not in readme, "Obsolete v1.1-to-v2.0 card5 left in README.md"
+    owners = {
+        "README.md": "docs/visuals_v2/chonk_v24_hero",
+        "docs/architecture/README.md": "../visuals_v2/chonk_v24_arch",
+        "docs/benchmarks/README.md": "../charts_v2/card_v24_cold_speedups",
+        "docs/benchmarks/serving.md": "../charts_v2/card4_multiuser_scaling",
+        "docs/benchmarks/quality.md": "../charts_v2/card3_quality_and_vram_envelope",
+        "docs/benchmarks/qwen4.md": "../charts_v2/card1_qwen4_exact_3090",
+    }
+    for page, prefix in owners.items():
+        path = ROOT / page
+        content = path.read_text(encoding="ascii")
+        assets = [f"{prefix}_{theme}.png" for theme in ("dark", "light")]
+        if page == "docs/benchmarks/serving.md":
+            assets.append("../visuals_v2/chonk_v2_5090_8agent_race_readme.gif")
+        for asset in assets:
+            assert asset in content, f"Missing visual in {page}: {asset}"
+            assert (path.parent / asset).is_file(), asset
     assert not (ROOT / "docs/visuals_v2/chonk_v2_viral_race_readme.gif").exists()
     assert (ROOT / "docs/visuals_v2/social_preview_v2.png").is_file()
     assert len(list((ROOT / "docs/visuals_v2").iterdir())) == 6
@@ -438,8 +453,6 @@ def test_roadmap_doc_clean_and_readme_links_valid() -> None:
     assert "\u2013" not in bench, "En dash found in docs/BENCHMARKS.md"
     assert "Not reported" not in bench, "Unwanted 'Not reported' cell found in docs/BENCHMARKS.md"
     assert not re.search(r"slot\s*#", bench, flags=re.IGNORECASE), "Internal 'Slot #' reference found in docs/BENCHMARKS.md"
-    assert "09d3048" not in bench, "Stale 09d3048 reference found in docs/BENCHMARKS.md"
-    assert "865.6" not in bench, "Stale 865.6 reference found in docs/BENCHMARKS.md"
     assert "2f2ac13f27b785c79689b4f5bd628d173b51230e" in bench
     bench_targets = re.findall(r"\]\(([^)#\s]+)\)", bench) + re.findall(r'(?:src|srcset)="([^"]+)"', bench)
     for target in bench_targets:
@@ -455,7 +468,7 @@ def test_release_workflow_engine_p0_p1_gates() -> None:
 
     raw = WORKFLOW_PATH.read_text(encoding="utf-8")
     data = yaml.safe_load(raw)
-    assert data["env"]["CHONK_ENGINE_COMMIT"] == "bf4c4512cafa7eebccbb627236f26d75e8d6fa78"
+    assert data["env"]["CHONK_ENGINE_COMMIT"] == "d5d8624d6769f3e52f4939850d9fddd215af7163"
     for legacy in ("use_v2_0", "apply_v2", "v1.1"):
         assert legacy not in raw, f"Legacy build mode left in the release workflow: {legacy}"
 

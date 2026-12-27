@@ -11,6 +11,38 @@ The installers in this checkout preserve unmanaged files. They back up managed f
 
 After installing the `chonk` command, the installers print the next steps. Run `chonk doctor` to check your setup and `chonk run nemochonk` to download the model and start the server.
 
+## Manual verification
+
+For a manual install, download the archive for your OS and backend from the [v2.4.2 release](https://github.com/V3sr/chonk.cpp/releases/tag/v2.4.2). Verify it in the download directory before extracting it.
+
+```bash
+curl -fLO https://github.com/V3sr/chonk.cpp/releases/download/v2.4.2/SHA256SUMS.txt &&
+sha256sum --check --ignore-missing SHA256SUMS.txt
+```
+
+On Windows, set `$archive` to the exact filename you downloaded.
+
+```powershell
+$archive = 'chonk-v2.4.2-windows-x64-cuda.zip'
+Invoke-WebRequest https://github.com/V3sr/chonk.cpp/releases/download/v2.4.2/SHA256SUMS.txt -UseBasicParsing -OutFile SHA256SUMS.txt -ErrorAction Stop
+$pattern = '^([0-9a-fA-F]{64})\s+\*?' + [regex]::Escape($archive) + '$'
+$expected = @(foreach ($line in (Get-Content -LiteralPath SHA256SUMS.txt -ErrorAction Stop)) {
+    if ($line -cmatch $pattern) { $Matches[1] }
+})
+if ($expected.Count -ne 1) { throw "Expected exactly one SHA-256 for $archive" }
+$actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256 -ErrorAction Stop).Hash
+if ($actual -ne $expected[0]) { throw "SHA-256 mismatch for $archive" }
+"Verified $archive"
+```
+
+Keep models outside the install directory. From the extracted archive root, run the launcher with `--bin-dir bin`. It defaults to CUDA. For a Vulkan archive, pass `--backend vulkan` as shown in this Linux example.
+
+```bash
+python3 chonk_launch.py --bin-dir bin --backend vulkan -m ~/models/NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4.gguf --preset auto
+```
+
+Check the [model catalog](models/README.md) for separate weight checksums. See [release history](releases.md) for changes between builds.
+
 ## Release archives
 
 The [release workflow](../.github/workflows/release-binaries.yml) builds four archives. Each includes `llama-server`, `llama-cli`, `llama-perplexity`, the Python launcher, licenses and `BUNDLE_INFO.txt`. Linux archives also include `run_chonk.sh`.
@@ -26,4 +58,4 @@ CUDA release builds target `75;80;86;89;120a-real` and enable `CHONK_SM120A_MXFP
 
 The published v2.4.2 archives use `llama.cpp` base `80ca635` and engine `5385768`. Check `BUNDLE_INFO.txt` for the engine commit and patch SHA-256 of a specific archive.
 
-Source builds from `main` apply [`patches/chonk-v2.4.patch`](../patches/chonk-v2.4.patch) to `llama.cpp` base `5090ef2882aa8c665218b633b840ef48afd186c0`. The patch comes from engine commit `bf4c4512cafa7eebccbb627236f26d75e8d6fa78` and includes the [sparse attention backport](https://github.com/ggml-org/llama.cpp/pull/35176).
+Source builds from `main` apply [`patches/chonk-v2.4.patch`](../patches/chonk-v2.4.patch) to `llama.cpp` base `5090ef2882aa8c665218b633b840ef48afd186c0`. The patch comes from engine commit `d5d8624d6769f3e52f4939850d9fddd215af7163` and includes the [sparse attention backport](https://github.com/ggml-org/llama.cpp/pull/35176).
