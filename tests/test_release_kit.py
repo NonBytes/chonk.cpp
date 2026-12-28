@@ -411,7 +411,7 @@ def test_roadmap_doc_clean_and_readme_links_valid() -> None:
         for stale in ("09d3048", "865.6", "card5_v11_to_v20"):
             assert stale not in content, f"Stale {stale} reference found in {page}"
     assert "5090ef2882aa8c665218b633b840ef48afd186c0" in readme
-    assert "237274909b1f85b44383c4a12856b909b932a225" in readme
+    assert "315052d559543fce19f3844d4995345a7307a9ff" in readme
     assert "2f2ac13" in (ROOT / "docs/benchmarks/nemochonk.md").read_text(encoding="ascii")
     assert "scripts/install.sh" in readme
     assert "scripts/install.ps1" in readme
@@ -468,7 +468,7 @@ def test_release_workflow_engine_p0_p1_gates() -> None:
 
     raw = WORKFLOW_PATH.read_text(encoding="utf-8")
     data = yaml.safe_load(raw)
-    assert data["env"]["CHONK_ENGINE_COMMIT"] == "237274909b1f85b44383c4a12856b909b932a225"
+    assert data["env"]["CHONK_ENGINE_COMMIT"] == "315052d559543fce19f3844d4995345a7307a9ff"
     for legacy in ("use_v2_0", "apply_v2", "v1.1"):
         assert legacy not in raw, f"Legacy build mode left in the release workflow: {legacy}"
 

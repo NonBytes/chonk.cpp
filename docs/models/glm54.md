@@ -6,7 +6,7 @@ The v2.5.0 alias `chonk run glm54` uses [GLM-5.4](https://huggingface.co/V3sr/GL
 
 Sum the model shards in the listing before downloading. Their sizes and checksums come from the Hub. The RTX 3090 NVMe result used `IQ1_M`, so it cannot establish a RAM or VRAM minimum for `IQ2_XS`.
 
-Start with text and no draft. On source, `chonk run glm54 --force-draft` adds the `Q4_K_M` [DFlash2 draft](https://huggingface.co/V3sr/GLM-5.4-DFlash2-chonk-GGUF). The launcher pins this file to `28c03d0298a5db2a30f9bdc02c2954b77cfb7915`. Verify the digest below for a manual download from `main`.
+Start with text and no draft. In v2.5.0, `chonk run glm54 --force-draft` adds the `Q4_K_M` [DFlash2 draft](https://huggingface.co/V3sr/GLM-5.4-DFlash2-chonk-GGUF). The launcher pins this file to `28c03d0298a5db2a30f9bdc02c2954b77cfb7915`. Verify the digest below for a manual download from `main`.
 
 If memory runs short, remove the draft and check the [single-slot context and NVMe settings](../LINUX.md#glm-54-deepseek-v41-flash-and-large-moe-models). No projector is bundled.
 

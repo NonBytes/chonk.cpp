@@ -12,9 +12,9 @@
 | [Hy4.1-flash 220B](docs/benchmarks/hy41flash.md)<br>IQ2_M-Q6p | DFly2.1, v2.4.1 | 48.4 / 48.3 GiB | **41.81** | **101.13** |
 | [Ling-3.3-flash 560B](docs/benchmarks/ling33.md)<br>IQ2_XS-Q6p | Off, v2.5.0 pre-release | 150.2 / 148.3 GiB | **13.33** | **18.15** |
 
-**Ling-3.3-flash 560B on NVMe** (~55 GiB RAM, zero flags, v2.5.0) reached **7.53 cold / 7.98 warm tok/s** on RTX 5090 + Samsung 990 PRO. [Full benchmarks & methodology](docs/benchmarks/README.md).
+**Ling-3.3-flash 560B on NVMe** (~55 GiB RAM, no `CHONK_*` overrides, 48 GiB host cache, v2.5.0) reached **7.53 cold / 7.98 warm tok/s** on RTX 5090 + Samsung 990 PRO ([Ling benchmarks](docs/benchmarks/ling33.md)).
 
-Cold decode in tok/s. RAM pairs follow GPU order. Ling reports process RSS on the 3090 and pinned experts on the 5090.
+Cold decode in tok/s. Ling rows are single-request (300 tokens); Nemo and Hy rows are 3-prompt geometric means. RAM pairs follow GPU order; Ling reports process RSS on the 3090 and pinned experts on the 5090. [Full benchmarks & methodology](docs/benchmarks/README.md).
 
 ## Quickstart
 
@@ -36,10 +36,11 @@ bash install.sh --version v2.5.0
 
 ```bash
 chonk doctor
+chonk run nemochonk --dry-run
 chonk run nemochonk
 ```
 
-In another terminal, run `curl.exe -i http://localhost:8080/health` (Windows) or `curl -i http://localhost:8080/health` (Linux).
+The first `chonk run nemochonk` downloads ~51.5 GiB. In another terminal, run `curl.exe -i http://localhost:8080/health` (Windows) or `curl -i http://localhost:8080/health` (Linux).
 
 ### Local GGUFs
 
@@ -80,7 +81,7 @@ chonk connect openclaw
 
 ### Source builds
 
-Apply [patches/chonk-v2.4.patch](patches/chonk-v2.4.patch) to `llama.cpp` base `5090ef2882aa8c665218b633b840ef48afd186c0` for engine `237274909b1f85b44383c4a12856b909b932a225`.
+Apply [patches/chonk-v2.4.patch](patches/chonk-v2.4.patch) to `llama.cpp` base `5090ef2882aa8c665218b633b840ef48afd186c0` for engine `315052d559543fce19f3844d4995345a7307a9ff`.
 
 [Linux build guide](docs/LINUX.md) | [Build scripts](scripts/README.md)
 

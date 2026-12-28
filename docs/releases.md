@@ -4,7 +4,7 @@
 
 ## What's New in v2.5.0
 
-This release uses `llama.cpp` base `5090ef28` and engine `23727490`. See the [full build pins](V2_RELEASE_ROADMAP.md#engine-provenance).
+This release uses `llama.cpp` base `5090ef28` and engine `315052d5`. See the [full build pins](V2_RELEASE_ROADMAP.md#engine-provenance).
 
 - `chonk run ling33` selects a [Ling-3.3-flash](models/ling33.md) text pack for your hardware. Drafting is off by default. Add `--force-draft` for the verified DSpark revision `6c9c4f97`.
 - `chonk run` plans memory and downloads missing files. [`chonk connect`](CLIENTS.md) prints client settings. `chonk doctor --share` generates a redacted hardware report locally without uploading it.

@@ -40686,7 +40686,7 @@ index 06feadfe720fbdb34983a02b0beb3e273d19556e..5630aa1cbf8d0619ff170d7f1ec3dc4e
      vk_pipeline pipeline_count_experts_bf16;
  
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index 3db0005f2a1981aa12ccad495d5f4118e2597d96..c79ff57ad1649415459f06bb9a61894d3c3c11bd 100644
+index 3db0005f2a1981aa12ccad495d5f4118e2597d96..357287de1ed657d909f5a69561561184ea31dce0 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 @@ -2196,6 +2196,12 @@ static bool ggml_vk_matmul_cm1_int_shmem_support(const vk_device& device, const
@@ -40773,10 +40773,10 @@ index 3db0005f2a1981aa12ccad495d5f4118e2597d96..c79ff57ad1649415459f06bb9a61894d
 +        const bool intel = device->architecture == INTEL_XE2;
 +        const uint32_t sg = intel ? 16u : 32u;
 +        auto add_grouped = [&](ggml_type t, const char * name, size_t len, const char * data) {
-+            for (uint32_t small = 0; small < (intel ? 1u : 2u); ++small) {
-+                const uint32_t wg = small ? 32u : 64u;
++            for (uint32_t small_k = 0; small_k < (intel ? 1u : 2u); ++small_k) {
++                const uint32_t wg = small_k ? 32u : 64u;
 +                const uint32_t r = intel ? 1u : 2u;
-+                ggml_vk_create_pipeline(device, device->pipeline_grouped_iq[small][t], name,
++                ggml_vk_create_pipeline(device, device->pipeline_grouped_iq[small_k][t], name,
 +                    len, data, "main", 4, bytes, {wg / sg * r, 1, 1}, {wg, r}, 1, false, true, sg);
 +            }
 +        };
@@ -40900,9 +40900,9 @@ index 3db0005f2a1981aa12ccad495d5f4118e2597d96..c79ff57ad1649415459f06bb9a61894d
 +    if (misalignment(a) || misalignment(b) || misalignment(dst) ||
 +        pad % 4 || pad + ggml_nbytes(ids) > cap || ggml_nbytes(a) > cap ||
 +        ggml_nbytes(b) > cap || ggml_nbytes(dst) > cap) return false;
-+    const bool small = dev->architecture != INTEL_XE2 && a->ne[0] < 2048;
-+    const auto & pipe = dev->pipeline_grouped_iq[small][a->type];
-+    return pipe && dev->pipeline_count_experts_tiny && dev->pipeline_quantize_q8_1_x4 &&
++    const bool small_k = dev->architecture != INTEL_XE2 && a->ne[0] < 2048;
++    const auto & pipe = dev->pipeline_grouped_iq[small_k][a->type];
++    return pipe != nullptr && dev->pipeline_count_experts_tiny != nullptr && dev->pipeline_quantize_q8_1_x4 != nullptr &&
 +        CEIL_DIV(uint64_t(a->ne[1]), pipe->wg_denoms[0]) <= lim.maxComputeWorkGroupCount[0];
 +}
 +
@@ -40916,9 +40916,9 @@ index 3db0005f2a1981aa12ccad495d5f4118e2597d96..c79ff57ad1649415459f06bb9a61894d
 -    bool quantize_y;
 -    vk_pipeline dmmv = ggml_vk_mat_vec_pipeline(ctx, dst, false, quantize_y);
 +    const bool grouped = ggml_vk_iq_grouped_ok(ctx, dst);
-+    const bool small = ctx->device->architecture != INTEL_XE2 && ne00 < 2048;
++    const bool small_k = ctx->device->architecture != INTEL_XE2 && ne00 < 2048;
 +    bool quantize_y = grouped;
-+    vk_pipeline dmmv = grouped ? ctx->device->pipeline_grouped_iq[small][src0->type] :
++    vk_pipeline dmmv = grouped ? ctx->device->pipeline_grouped_iq[small_k][src0->type] :
 +                                 ggml_vk_mat_vec_pipeline(ctx, dst, false, quantize_y);
 +    const size_t route_bytes = grouped && nei1 > 1 ? sizeof(uint32_t) * (3 + 10 * nei0 * nei1) : 0;
      const ggml_type y_kernel_type = ggml_vk_mat_vec_y_type(src1, true);
@@ -40967,10 +40967,10 @@ index 3db0005f2a1981aa12ccad495d5f4118e2597d96..c79ff57ad1649415459f06bb9a61894d
 +            const auto compute = vk::PipelineStageFlagBits::eComputeShader;
 +            const auto indirect = vk::PipelineStageFlagBits::eDrawIndirect;
 +            auto & cmd = subctx->s->buffer->buf;
-+            const vk::MemoryBarrier ready(vk::AccessFlagBits::eShaderWrite,
-+                vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite |
-+                vk::AccessFlagBits::eIndirectCommandRead);
-+            cmd.pipelineBarrier(compute, compute | indirect, {}, {ready}, {}, {});
++            cmd.pipelineBarrier(compute, compute | indirect, {},
++                {{{vk::AccessFlagBits::eShaderWrite},
++                  {vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite |
++                   vk::AccessFlagBits::eIndirectCommandRead}}}, {}, {});
 +            const std::array<vk::DescriptorBufferInfo, 4> bindings = {d_X, packed_y, d_D, map};
 +            ggml_vk_dispatch_pipeline_impl(ctx, subctx, dmmv, bindings, pc.data(), sizeof(pc),
 +                {uint32_t(ne01), uint32_t(nei0 * nei1), 1}, map.buffer->buffer);

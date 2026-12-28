@@ -58,4 +58,4 @@ CUDA release builds target `75;80;86;89;120a-real` and enable `CHONK_SM120A_MXFP
 
 Check `BUNDLE_INFO.txt` for the engine commit and patch SHA-256 of a specific archive.
 
-The v2.5.0 builds apply [`patches/chonk-v2.4.patch`](../patches/chonk-v2.4.patch) to `llama.cpp` base `5090ef2882aa8c665218b633b840ef48afd186c0`. The patch comes from engine commit `237274909b1f85b44383c4a12856b909b932a225` and includes the [sparse attention backport](https://github.com/ggml-org/llama.cpp/pull/35176).
+The v2.5.0 builds apply [`patches/chonk-v2.4.patch`](../patches/chonk-v2.4.patch) to `llama.cpp` base `5090ef2882aa8c665218b633b840ef48afd186c0`. The patch comes from engine commit `315052d559543fce19f3844d4995345a7307a9ff` and includes the [sparse attention backport](https://github.com/ggml-org/llama.cpp/pull/35176).

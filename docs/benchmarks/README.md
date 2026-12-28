@@ -4,7 +4,7 @@ Choose the **build and weights** that match your run. [Setup pages](../models/RE
 
 | Model | Measurement | Evidence |
 | - | - | - |
-| [Ling-3.3-flash](ling33.md) | v2.5.0 pre-release `IQ2_XS-Q6p`, pinned RAM and HostTier | [Builds and evidence](ling33.md#build-and-evidence) |
+| [Ling-3.3-flash](ling33.md) | v2.5.0 NVMe default (`7.53 cold / 7.98 warm`, RTX 5090 + 990 PRO, 48 GiB host cache) and pre-release pinned RAM / HostTier | [Builds and evidence](ling33.md#build-and-evidence) |
 | [Hy4.1-flash](hy41flash.md) | v2.4.1 `IQ2_M-Q6p` with DFly2.1, seven GPUs | [Cold, warm, edits and PP5.6K](hy41flash.md#hy41-flash-220b) |
 | [NemoChonk 95B](nemochonk.md) | v2.4.1 GSQ-RCO `IQ3_XXS` with MTP-2 | [Seven GPUs](nemochonk.md#nemochonk-95b-and-glm-54-754b) |
 | [NemoChonk 95B](nemochonk.md#nemochonk-95b-q8_0-mxfp4-v20) | v2.0 `Q8_0-MXFP4` with repeated-prompt warm decode | [Five GPUs and PP32K](nemochonk.md#nemochonk-pp32k-prefill) |

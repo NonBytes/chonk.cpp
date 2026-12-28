@@ -4,7 +4,7 @@
 
 1. Run `chonk doctor` in a fresh terminal. If the command is missing, check the [install path](../README.md#quickstart).
 2. Confirm your [model files](models/README.md) belong to the same quant. Keep both Hy shards. For Qwen4, keep the host table's `.gguf_file` extension.
-3. Preview the launch with `--print-cmd`. For Ling or `--engine`, use the [source launcher](architecture/engine-routing.md).
+3. Preview the launch with `--print-cmd`. For Ling or `--engine` routing details, see [engine routing](architecture/engine-routing.md).
 4. After loading finishes, run `curl -i http://localhost:8080/health` (`curl.exe` in PowerShell). Expect HTTP 200. Check the server port and [client base URL](CLIENTS.md) if requests still fail.
 
 ## Memory or performance problems
