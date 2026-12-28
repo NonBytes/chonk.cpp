@@ -1,6 +1,14 @@
 # Release history
 
-[Install v2.5.0](../README.md#quickstart) | [Verify an archive](V2_RELEASE_ROADMAP.md#manual-verification) | [Performance by build](benchmarks/README.md)
+[Install v2.5.1](../README.md#quickstart) | [Verify an archive](V2_RELEASE_ROADMAP.md#manual-verification) | [Performance by build](benchmarks/README.md)
+
+## What's New in v2.5.1
+
+This release uses `llama.cpp` base `5090ef28` and engine `10175ab6`. See the [full build pins](V2_RELEASE_ROADMAP.md#engine-provenance).
+
+- Opt-in mixed-quant overlapped prefill streaming (`CHONK_PREFILL_STREAM_MIXED=1`, off by default), contributed by `@chadstthomas-svg` in [PR #27](https://github.com/V3sr/chonk.cpp/pull/27) for mixed quantized expert types with `LLAMA_MOE_PREFILL_STAGE_OVERLAP=1`.
+- Opt-in `CHONK_SPEC_UNION=1` now allows `--jinja` chat template stop strings (`antiprompt`) while preserving stop-word truncation via `process_token()`.
+- Opt-in `CHONK_IQ_LOP3_GEMV=1` restricts `MUL_MAT_ID` dispatch to `ncols_dst == 1` so multi-row speculative verification falls back cleanly to stock MMVQ/MMQ.
 
 ## What's New in v2.5.0
 

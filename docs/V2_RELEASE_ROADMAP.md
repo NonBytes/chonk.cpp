@@ -1,6 +1,6 @@
 # chonk.cpp prebuilt releases
 
-Use the [quickstart](../README.md#quickstart) to install the v2.5.0 binaries. You need 64-bit Python 3.10+, an x86-64 CPU with AVX2, FMA, F16C and BMI2, and a compatible GPU driver. Vulkan also needs a loader.
+Use the [quickstart](../README.md#quickstart) to install the v2.5.1 binaries. You need 64-bit Python 3.10+, an x86-64 CPU with AVX2, FMA, F16C and BMI2, and a compatible GPU driver. Vulkan also needs a loader.
 
 ## Installation and upgrades
 
@@ -13,18 +13,18 @@ After installing the `chonk` command, the installers print the next steps. Run `
 
 ## Manual verification
 
-For a manual install, download the archive for your OS and backend from the [v2.5.0 release](https://github.com/V3sr/chonk.cpp/releases/tag/v2.5.0). Verify it in the download directory before extracting it.
+For a manual install, download the archive for your OS and backend from the [v2.5.1 release](https://github.com/V3sr/chonk.cpp/releases/tag/v2.5.1). Verify it in the download directory before extracting it.
 
 ```bash
-curl -fLO https://github.com/V3sr/chonk.cpp/releases/download/v2.5.0/SHA256SUMS.txt &&
+curl -fLO https://github.com/V3sr/chonk.cpp/releases/download/v2.5.1/SHA256SUMS.txt &&
 sha256sum --check --ignore-missing SHA256SUMS.txt
 ```
 
 On Windows, set `$archive` to the exact filename you downloaded.
 
 ```powershell
-$archive = 'chonk-v2.5.0-windows-x64-cuda.zip'
-Invoke-WebRequest https://github.com/V3sr/chonk.cpp/releases/download/v2.5.0/SHA256SUMS.txt -UseBasicParsing -OutFile SHA256SUMS.txt -ErrorAction Stop
+$archive = 'chonk-v2.5.1-windows-x64-cuda.zip'
+Invoke-WebRequest https://github.com/V3sr/chonk.cpp/releases/download/v2.5.1/SHA256SUMS.txt -UseBasicParsing -OutFile SHA256SUMS.txt -ErrorAction Stop
 $pattern = '^([0-9a-fA-F]{64})\s+\*?' + [regex]::Escape($archive) + '$'
 $expected = @(foreach ($line in (Get-Content -LiteralPath SHA256SUMS.txt -ErrorAction Stop)) {
     if ($line -cmatch $pattern) { $Matches[1] }
