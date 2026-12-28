@@ -25,7 +25,7 @@ Each row shows two requests in order, **cold / warm**. HostTier sizes are reques
 | RTX 5090, pinned RAM | Tiered + DSpark | 577 | 92.25 / 97.93 | 15.68 / 11.30 | 214/430, 186/560 |
 | RTX 5090, 48 GiB HostTier | Tiered + DSpark | 601 | 47.44 / 50.73 | 10.15 / 11.31 | 195/515, 196/510 |
 
-The [README](../../README.md#gpus--speed) lists 150.2 / 148.3 GiB for the pinned runs. The RTX 3090 figure measures process resident memory (RSS). The RTX 5090 figure counts only pinned expert weights.
+The [README](../../README.md#gpus--speed) lists 150.2 / 150.3 GiB for the pinned runs; both measure process resident memory (RSS). The 148.30 GiB pinned-expert figure in the pre-release table below counts only pinned expert weights on the older pre-release 5090 run.
 
 **Tiered** runs enabled `CHONK_HOST_RESERVATIONS=1`, `CHONK_TIER_ENGINE=1` and `CHONK_PREFILL_TIER=1` together.
 

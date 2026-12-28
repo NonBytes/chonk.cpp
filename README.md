@@ -2,19 +2,24 @@
 
 <a name="chonkcpp"></a>Run 95B to 560B MoE models on one GPU with RAM or NVMe offload.
 
-[Quickstart](#quickstart) | [Models](#models) | [Clients](#clients) | [Source builds](#source-builds) | [Docs](#docs) | [Releases](https://github.com/V3sr/chonk.cpp/releases)
+[Quickstart](#quickstart) | [Models](#models) | [Clients](#clients) | [v2.5.0 highlights](#v250-highlights) | [Source builds](#source-builds) | [Docs](#docs) | [Releases](https://github.com/V3sr/chonk.cpp/releases)
 
 ## GPUs & Speed
 
-| Model | Draft / Build | RAM used | RTX 3090 | RTX 5090 |
-| :-- | :-- | :-- | --: | --: |
-| [NemoChonk 95B](docs/benchmarks/nemochonk.md)<br>IQ3_XXS | MTP-2, v2.4.1 | 33.8 GiB | **85.89** | **195.14** |
-| [Hy4.1-flash 220B](docs/benchmarks/hy41flash.md)<br>IQ2_M-Q6p | DFly2.1, v2.4.1 | 48.4 / 48.3 GiB | **41.81** | **101.13** |
-| [Ling-3.3-flash 560B](docs/benchmarks/ling33.md)<br>IQ2_XS-Q6p | Off, v2.5.0 pre-release | 150.2 / 148.3 GiB | **13.33** | **18.15** |
+| Model | RAM (GiB) | RTX 3090 (Cold / Warm) | RTX 5090 (Cold / Warm) |
+| :-- | --: | --: | --: |
+| [NemoChonk 95B](docs/benchmarks/nemochonk.md)<br>IQ3_XXS, MTP-2 | 33.8 | **85.9 / 105.1** | **195.1 / 258.7** |
+| [Hy4.1-flash 220B](docs/benchmarks/hy41flash.md)<br>IQ2_M-Q6p, DFly2.1 Q4_K_M | 48.4 / 48.3 | **41.8 / 45.8** | **103.2 / 105.7** |
+| [Ling-3.3-flash 560B (RAM)](docs/benchmarks/ling33.md)<br>IQ2_XS-Q6p, No draft | 150.2 / 150.3 | **13.3 / 14.3** | **33.0 / 32.2** |
+| [Ling-3.3-flash 560B (SSD)](docs/benchmarks/ling33.md)<br>IQ2_XS-Q6p, Opt-in spill | 53.6 | **6.43 / 6.14** | **15.34 / 15.14** |
 
-**Ling-3.3-flash 560B on NVMe** (~55 GiB RAM, no `CHONK_*` overrides, 48 GiB host cache, v2.5.0) reached **7.53 cold / 7.98 warm tok/s** on RTX 5090 + Samsung 990 PRO ([Ling benchmarks](docs/benchmarks/ling33.md)).
+Cold / Warm decode in tok/s (RAM follows GPU order). v2.4.1 (3-prompt / 2-prompt geometric means): Nemo on both GPUs, Hy on 3090. v2.5.0 (single-request 300 tok, engine `23727490`; 3090 Ling RAM from earlier build `1fba03fb`): Hy and Ling on PCIe 5.0 x16 RTX 5090, Ling SSD on 3090 (real 62.7 GiB 64 GB PC; zero-override default 5.83 / 5.60 at 35.8 GiB) and 5090 (capped to 53.6 GiB RSS on a 251 GiB host, 13.7 GB/s SSD reads). Same-box PCIe 5.0 5090 Hy4.1 vs mainline `llama.cpp --moe-cache-mib` (no draft, 68.45 cold): 71.57 chonk no draft, 103.23 chonk + DFly2.1 (1.51x). `llama.cpp 5090ef28` does not load this Ling GGUF; Ling KLD vs BF16 is not measured yet. [Full benchmarks & methodology](docs/benchmarks/README.md).
 
-Cold decode in tok/s. Ling rows are single-request (300 tokens); Nemo and Hy rows are 3-prompt geometric means. RAM pairs follow GPU order; Ling reports process RSS on the 3090 and pinned experts on the 5090. [Full benchmarks & methodology](docs/benchmarks/README.md).
+## v2.5.0 Highlights
+
+- **Ling-3.3-flash 560B** on one GPU: **6.43 / 6.14 tok/s** on a real 64 GB PC + RTX 3090 (53.6 GiB RSS, opt-in SSD spill; 5.83 / 5.60 zero-override), **15.34 / 15.14 tok/s** on RTX 5090 at 53.6 GiB RSS, and **33.00 / 32.18 tok/s** in RAM on PCIe 5.0 RTX 5090 (49.91 / 54.95 on PRO 6000 S with DSpark).
+- **Hy4.1-flash 220B** on PCIe 5.0 RTX 5090: **103.23 cold / 105.66 warm tok/s** with DFly2.1 (1.51x vs mainline `llama.cpp --moe-cache-mib` without a draft; +3% to +5% warm prefill).
+- Automatic Linux NVMe/HostTier spill defaults, fast-open CPK4 packs (14.08 GB/s on 4x Gen5 RAID0), and `chonk connect` for Claude Code, Cursor or OpenClaw. [v2.5.0 release](https://github.com/V3sr/chonk.cpp/releases/tag/v2.5.0) | [Release notes](docs/releases.md)
 
 ## Quickstart
 
@@ -81,7 +86,7 @@ chonk connect openclaw
 
 ### Source builds
 
-Apply [patches/chonk-v2.4.patch](patches/chonk-v2.4.patch) to `llama.cpp` base `5090ef2882aa8c665218b633b840ef48afd186c0` for engine `315052d559543fce19f3844d4995345a7307a9ff`.
+Apply [patches/chonk-v2.4.patch](patches/chonk-v2.4.patch) to `llama.cpp` base `5090ef2882aa8c665218b633b840ef48afd186c0` for engine `0a8036cb2d24c5389c3b760bcbc1e1524fdb0c51`.
 
 [Linux build guide](docs/LINUX.md) | [Build scripts](scripts/README.md)
 

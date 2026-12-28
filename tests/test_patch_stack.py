@@ -113,7 +113,7 @@ def test_patch_touches_expected_files_once(patch_text: str) -> None:
     assert expected <= set(files), f"Missing from the patch: {sorted(expected - set(files))}"
     new = patch_text.count("\nnew file mode ")
     desktop_sha = "bb46fccc69afa6fef4b9d148dc02cf169288a9961777e821b467933583bfca90"
-    counts = (99, 209) if hashlib.sha256(patch_text.encode()).hexdigest() == desktop_sha else (109, 223)
+    counts = (99, 209) if hashlib.sha256(patch_text.encode()).hexdigest() == desktop_sha else (109, 225)
     assert (len(files) - new, new) == counts, "Update the file counts in README.md and docs/BENCHMARKS.md too"
 
 
@@ -322,6 +322,13 @@ FEATURES: dict[str, tuple[str, ...]] = {
         "run_direct",
         "submit_async",
         "CHONK_NVME_SHADOW_PREFETCH",
+    ),
+    "slot20-prefill-mixed-banks": (
+        "CHONK_PREFILL_STREAM_MIXED",
+        "prefill-mixed-banks.h",
+        "test-chonk-prefill-mixed-banks",
+        "lease_mixed",
+        "ncols_eligible",
     ),
     "pr18-slot15-linux-iouring": (
         "CHONK_NVME_READ_FIXED",
