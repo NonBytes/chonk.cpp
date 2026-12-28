@@ -1,4 +1,9 @@
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/visuals_v2/chonk_v24_hero_dark.png"><img src="docs/visuals_v2/chonk_v24_hero_light.png" alt="chonk.cpp v2.4.1 measurements: sparse MoE inference on one NVIDIA GPU with standard GGUFs. Cold decode with unpruned routing on V3sr Hy4.1-flash IQ2_M-Q6p: 101.1 tok/s on one RTX 5090, 94.3 tok/s on one RTX 6000 Ada, 41.8 tok/s on one RTX 3090."></picture>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/V3sr/chonk.cpp/main/docs/visuals_v2/chonk_v24_hero_dark.png">
+    <img src="https://raw.githubusercontent.com/V3sr/chonk.cpp/main/docs/visuals_v2/chonk_v24_hero_light.png" alt="chonk.cpp: sparse MoE inference on one NVIDIA GPU" width="100%">
+  </picture>
+</p>
 
 <a name="chonkcpp"></a>Run 95B to 560B MoE models on one GPU with RAM or NVMe offload.
 
@@ -86,7 +91,7 @@ chonk connect openclaw
 
 ### Source builds
 
-Apply [patches/chonk-v2.4.patch](patches/chonk-v2.4.patch) to `llama.cpp` base `5090ef2882aa8c665218b633b840ef48afd186c0` for engine `0a8036cb2d24c5389c3b760bcbc1e1524fdb0c51`.
+Apply [patches/chonk-v2.4.patch](patches/chonk-v2.4.patch) to `llama.cpp` base `5090ef2882aa8c665218b633b840ef48afd186c0` for engine `10175ab626a2d9ae41f9575f61c7a35217e3f72d`.
 
 [Linux build guide](docs/LINUX.md) | [Build scripts](scripts/README.md)
 

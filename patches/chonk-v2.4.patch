@@ -3606,7 +3606,7 @@ index 0000000000000000000000000000000000000000..8068d9fa0c9c5324c8fb3ecd7a7ff993
 +} // namespace server_chonk
 diff --git a/common/chonk-spec-union.h b/common/chonk-spec-union.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..4da48e7b570fb1a1e7ee2972f130cebddc1cf108
+index 0000000000000000000000000000000000000000..6ebd066d81dfdff826e053f14235ff7598b4c153
 --- /dev/null
 +++ b/common/chonk-spec-union.h
 @@ -0,0 +1,341 @@
@@ -3658,10 +3658,10 @@ index 0000000000000000000000000000000000000000..4da48e7b570fb1a1e7ee2972f130cebd
 +    in.moe_cache_cpu_share = base.moe_cache_cpu_share;
 +    in.spec_is_replay = s.spec_is_replay;
 +    in.has_mtmd = s.prompt.tokens.has_mtmd;
-+    in.audio_stream = s.audio_stream;
++    in.audio_stream = bool(s.audio_stream);
 +    in.has_inp_embd = !s.inp_embd.empty();
 +    in.has_lora = !s.lora.empty();
-+    in.tgt_argmax = s.tgt_argmax;
++    in.tgt_argmax = bool(s.tgt_argmax);
 +    in.has_smpl = bool(s.smpl);
 +    in.backend_sampling = p.sampling.backend_sampling;
 +    in.n_probs = p.sampling.n_probs;
